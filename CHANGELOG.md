@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.6
+
+- **Reject non-piece HTTP 200 responses in HEAD probes and GET fetches.** Misconfigured
+  storage providers or reverse proxies that answer `/piece/{cid}` with HTTP 200
+  `text/html` (or an error body) previously won both `FilecoinRegistry.probeProviders`
+  and `RemoteStore.hedgedRace`, poisoning the cache with HTML. Both paths now reject
+  web/error `Content-Type`s (`text/html`, `text/plain`, `application/json`, XML) and
+  verify `Content-Length` / streamed byte counts against the exact raw payload size
+  encoded in PieceCIDv2.
+
 ## 0.4.5
 
 - **A partial availability resolution is upgraded by the fetch.** An availability probe

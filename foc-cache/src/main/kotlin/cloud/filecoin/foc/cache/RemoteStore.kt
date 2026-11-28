@@ -172,16 +172,20 @@ internal class RemoteStore(
             )
         }
         val total = candidates.size
+        val expectedSize = pieceCidV2RawSize(ref.pieceCid)
 
         while (candidates.isNotEmpty()) {
-            val (url, response) = hedgedRace(candidates, errors) ?: break
+            val (url, response) = hedgedRace(candidates, ref.pieceCid, errors) ?: break
             candidates.remove(url)
             try {
-                response.use { resp ->
+                val written = response.use { resp ->
                     val body = resp.body ?: throw IOException("Empty response body")
                     body.byteStream().use { input ->
                         target.outputStream().use { out -> input.copyTo(out, BODY_BUFFER) }
                     }
+                }
+                if (expectedSize != null && written != expectedSize) {
+                    throw IOException("Body length mismatch (got $written, expected $expectedSize)")
                 }
                 return@withContext
             } catch (ce: CancellationException) {
@@ -267,6 +271,7 @@ internal class RemoteStore(
      */
     private suspend fun hedgedRace(
         candidates: List<String>,
+        pieceCid: String,
         errors: MutableList<String>,
     ): Pair<String, Response>? = coroutineScope {
         val winner = CompletableDeferred<Pair<String, Response>>()
@@ -286,10 +291,11 @@ internal class RemoteStore(
                             val call = http.newCall(Request.Builder().url(url).get().build())
                             calls[url] = call
                             val resp = call.execute()
+                            val rejection = validatePieceResponseHeaders(resp, pieceCid)
                             when {
-                                !resp.isSuccessful -> {
+                                rejection != null -> {
                                     resp.close()
-                                    recordError(errors, "$url -> non-2xx (${resp.code})")
+                                    recordError(errors, "$url -> $rejection")
                                 }
                                 !winner.complete(url to resp) -> resp.close() // lost the race
                             }

@@ -306,7 +306,7 @@ internal class FilecoinRegistry(
                             val call = probeHttp.newCall(Request.Builder().url(url).head().build())
                             calls[provider.id] = call
                             call.execute().use { response ->
-                                if (response.isSuccessful) {
+                                if (validatePieceResponseHeaders(response, pieceCid) == null) {
                                     val reachedTarget = synchronized(lock) {
                                         found += provider
                                         found.size >= target
