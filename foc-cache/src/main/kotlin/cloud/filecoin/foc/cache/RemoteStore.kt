@@ -123,7 +123,7 @@ internal class RemoteStore(
             // FilBeam first: millisecond latency when it works, and it is already the
             // first candidate the fetch race would try.
             val beam = ref.filBeamUrl
-            if (beam != null && probeUrl(beam)) {
+            if (beam != null && probeUrl(beam, ref.pieceCid)) {
                 registryJob?.cancel()
                 return@coroutineScope true
             }
@@ -134,14 +134,16 @@ internal class RemoteStore(
             // the on-chain registry. No registry probe is repeated here.
             val candidates = buildCandidates(ref, includeRegistry = false)
             if (candidates.isEmpty()) return@coroutineScope false
-            val winner = hedgedRace(candidates, mutableListOf()) ?: return@coroutineScope false
+            val winner = hedgedRace(candidates, ref.pieceCid, mutableListOf()) ?: return@coroutineScope false
             winner.second.close()
             true
         }
     }
 
-    private fun probeUrl(url: String): Boolean = try {
-        probeHttp.newCall(Request.Builder().url(url).get().build()).execute().use { it.isSuccessful }
+    private fun probeUrl(url: String, pieceCid: String): Boolean = try {
+        probeHttp.newCall(Request.Builder().url(url).get().build()).execute().use {
+            validatePieceResponseHeaders(it, pieceCid) == null
+        }
     } catch (_: Exception) {
         false
     }

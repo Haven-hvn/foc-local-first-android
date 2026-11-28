@@ -7,7 +7,7 @@ import okhttp3.Response
  * a provider in HEAD probes or streaming its body in GET fetches.
  *
  * Misconfigured storage providers, parked domains, and reverse proxies sometimes
- * answer arbitrary `/piece/*` paths with HTTP 200 `text/html` (or an error body)
+ * answer arbitrary `/piece/<cid>` paths with HTTP 200 `text/html` (or an error body)
  * in milliseconds — winning both the HEAD probe and the hedged GET race ahead of
  * the real SP. Checking `Content-Type` and the exact raw byte length encoded in
  * PieceCIDv2 rejects those responses before they poison the cache.
