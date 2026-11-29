@@ -4,84 +4,37 @@ import java.io.File
 import java.time.Duration
 
 /**
+ * Controls how metered FilBeam CDN endpoints ([PieceRef.filBeamUrl]) are scheduled
+ * when [PieceRef.cdnEnabled] permits CDN usage.
+ *
+ * Regardless of policy, if [PieceRef.cdnEnabled] is `false`, FilBeam is never contacted,
+ * and every CDN response undergoes the exact same [PieceCidVerifier] check before installation.
+ */
+enum class CdnPolicy {
+    /** Never contact FilBeam, even if [PieceRef.cdnEnabled] is true. */
+    DISABLED,
+
+    /**
+     * Default cost-preserving policy: use free Direct SP `/piece` (and IPFS if indexed) first;
+     * contact FilBeam only when primary SP candidates are unavailable or fail.
+     */
+    FALLBACK_ONLY,
+
+    /**
+     * Allow FilBeam as a delayed fallback/hedge on interactive [TransferPriority.FOREGROUND]
+     * reads after [Config.cdnLatencyAssistDelay], while keeping it fallback-only for background
+     * [FocCache.fetch] warm-ups and out of bulk multi-source striping.
+     */
+    LATENCY_ASSIST,
+
+    /** Allow FilBeam to race immediately and participate alongside SPs in bulk striping. */
+    BULK_ALLOWED,
+}
+
+/**
  * Configuration for [FocCache]. Field names deliberately mirror
  * `logos-storage-nim/storage/conf.nim` (`storage-quota`, `block-ttl`, `data-dir`)
  * so behavior maps cleanly between the two implementations.
- *
- * @property cacheDir              On-disk cache root. One subdirectory per piece.
- * @property quotaBytes            Hard cap for the on-disk cache in bytes. When exceeded,
- *                                 the LRU evictor drops least-recently-accessed pieces
- *                                 until usage is under the cap. Analog of
- *                                 `storage-quota` (default 21474836480 = 20 GiB).
- *                                 Ignored when [autoQuota] is set.
- * @property autoQuota             If set, the quota is sized from the device's free space
- *                                 when the cache is constructed (see [AutoQuota]), and
- *                                 [quotaBytes] is only the fallback if free space can't
- *                                 be read.
- * @property blockTtl              How long a cached piece is considered fresh. Expired
- *                                 pieces are re-fetched on next access. Analog of
- *                                 `block-ttl` (default 30d in nim).
- * @property chunkSize             Streaming chunk size (bytes) for [FocCache.stream].
- *                                 Same role as the `chunkSize` arg in
- *                                 `storage_module_plugin.h::downloadToUrl`.
- * @property fetchTimeout          Per-attempt connect and read-inactivity timeout when
- *                                 fetching from an SP or gateway. Since 0.2.0 bodies are
- *                                 streamed to disk, so this bounds a stalled transfer,
- *                                 not the total time for a large piece.
- * @property maxParallelFetches    Cap on concurrent HTTP fetches for the same
- *                                 piece during the hedged race. FOC pieces are
- *                                 stored on ≥2 SPs (pricing minimum) and often
- *                                 more when secondaries are discovered via
- *                                 IPNI. `2`-`4` is a good default: enough
- *                                 parallelism to bypass a slow provider without
- *                                 wasting bandwidth if the first one is fast.
- * @property hedgeDelay            How long to wait before adding another
- *                                 parallel attempt during the race. `Duration.ZERO`
- *                                 fires all candidates immediately (max
- *                                 aggressiveness); a small value (150–300 ms)
- *                                 lets a fast primary complete before we spend
- *                                 mobile bandwidth on backups.
- * @property enableProviderLookup  If true and a piece's explicit endpoints all fail,
-
- *                                 the remote store falls back to
- *                                 [ProviderResolver] (Delegated Routing v1 over Amino DHT
- *                                 + IPNI). Same discovery surface ipfs-check uses.
- * @property routingEndpoint       Delegated Routing v1 endpoint. Defaults to
- *                                 [ProviderResolver.DEFAULT_ENDPOINT]. Point this at a
- *                                 self-hosted Kubo / someguy if you don't want to depend
- *                                 on the public one.
- * @property routingTimeout        HTTP timeout for the routing lookup itself.
- * @property enableChainProviderResolution
- *                                 When true (default) and a [PieceRef] carries no
- *                                 explicit `providerServiceUrls`, resolve the piece's
- *                                 storage providers from Filecoin's on-chain
- *                                 ServiceProviderRegistry for [PieceRef.chain] and
- *                                 HEAD-probe them. This is the writer-independent
- *                                 retrieval path: it needs no provider list in the
- *                                 entity, so it works for any uploader. Costs one
- *                                 cached chain read per network plus a HEAD per
- *                                 provider per piece.
- * @property registryCacheTtl       How long to cache a network's SP-registry read so
- *                                 a burst of pieces does not re-query the chain each time.
- * @property probeTimeout           Per-provider HEAD-probe timeout during chain resolution.
- *                                 Bounds each provider request (connect, TLS, response)
- *                                 so an unreachable SP cannot stall the whole probe.
- * @property probeConcurrency       Maximum concurrent provider HEAD probes during chain
- *                                 resolution. Probes are headers-only, so this can be much
- *                                 higher than [maxParallelFetches] (which caps body
- *                                 transfers). Default 16 keeps a 50+ provider registry
- *                                 responsive without opening one socket per provider.
- * @property pieceResolutionTtl    How long a resolved per-piece provider list is cached.
- *                                 A single piece open probes providers for availability
- *                                 and then again to fetch; without this the same piece
- *                                 pays for the full probe multiple times. The cache is
- *                                 in-memory and dies with the process.
- * @property negativePieceResolutionTtl
- *                                 How long a "no provider serves this piece" result is
- *                                 cached. Shorter than [pieceResolutionTtl] so a piece that
- *                                 becomes available again is retried quickly, while a
- *                                 genuinely unavailable piece does not repeat a full
- *                                 probe on every retry tap.
  */
 data class Config(
     val cacheDir: File,
@@ -94,15 +47,52 @@ data class Config(
     val hedgeDelay: Duration = Duration.ofMillis(200),
     val enableProviderLookup: Boolean = true,
     val routingEndpoint: String = ProviderResolver.DEFAULT_ENDPOINT,
-
     val routingTimeout: Duration = Duration.ofSeconds(10),
-
     val enableChainProviderResolution: Boolean = true,
     val registryCacheTtl: Duration = Duration.ofDays(7),
     val probeTimeout: Duration = Duration.ofSeconds(8),
     val probeConcurrency: Int = 16,
     val pieceResolutionTtl: Duration = Duration.ofMinutes(5),
     val negativePieceResolutionTtl: Duration = Duration.ofSeconds(30),
+    /**
+     * When true (default), retrieved bytes MUST pass cryptographic verification against
+     * [PieceRef.pieceCid] before any [PieceTransform] or [LocalStore] installation.
+     * Malformed or unsupported CIDs fail closed immediately before network retrieval.
+     * Setting false disables commitment verification only (never HTTP status, range,
+     * length, or representation checks).
+     */
+    val verifyPieceCid: Boolean = true,
+    /** Explicit opt-in to allow metered FilBeam CDN in bulk multi-source transfers. */
+    val includeCdnInMultiSource: Boolean = false,
+    /** Scheduling policy for metered FilBeam CDN when [PieceRef.cdnEnabled] is true. */
+    val cdnPolicy: CdnPolicy = if (includeCdnInMultiSource) CdnPolicy.BULK_ALLOWED else CdnPolicy.FALLBACK_ONLY,
+    /** Delay before adding FilBeam on foreground reads under [CdnPolicy.LATENCY_ASSIST]. */
+    val cdnLatencyAssistDelay: Duration = Duration.ofMillis(500),
+    /** Maximum concurrent active transfer streams across all pieces in this [FocCache]. */
+    val maxGlobalStreams: Int = 8,
+    /** Stream permits reserved exclusively for [TransferPriority.FOREGROUND] requests. */
+    val reservedForegroundStreams: Int = 2,
+    /** Enable adaptive multi-provider HTTP `Range` striping for pieces `>= minStripeBytes`. */
+    val enableMultiSource: Boolean = true,
+    /** Pieces smaller than this threshold bypass sub-range striping and use best-source + hedge. */
+    val minStripeBytes: Long = 1_040_384L,
+    /**
+     * `2^logicalBlockShift` 127-byte Fr32 quads per logical block (`13` -> `1,040,384` bytes,
+     * an exact height-15 Fr32 Merkle subtree).
+     */
+    val logicalBlockShift: Int = 13,
+    /** Initial target active streams per piece before marginal-goodput scaling expands further. */
+    val initialActiveStreams: Int = 2,
+    /** Upper bound on concurrent streams used by the adaptive controller for a single piece. */
+    val maxStreamsPerPiece: Int = 6,
+    /** Maximum concurrent streams opened against any single provider origin for one piece. */
+    val maxStreamsPerProvider: Int = 3,
+    /** Minimum predicted completion-time improvement required before splitting an active extent. */
+    val splitBenefitMargin: Duration = Duration.ofMillis(100),
+    /** No-progress duration before a stream is considered stalled when healthy alternates exist. */
+    val stallTimeout: Duration = Duration.ofSeconds(3),
+    /** Maximum fraction of piece size (floor: 1 logical block) budgeted for duplicate hedge bytes. */
+    val maxDuplicateByteFraction: Double = 0.05,
 ) {
     init {
         require(quotaBytes > 0) { "quotaBytes must be > 0" }
@@ -117,8 +107,32 @@ data class Config(
         require(!negativePieceResolutionTtl.isNegative) {
             "negativePieceResolutionTtl must be non-negative"
         }
+        require(!cdnLatencyAssistDelay.isNegative) { "cdnLatencyAssistDelay must be non-negative" }
+        require(maxGlobalStreams >= 1) { "maxGlobalStreams must be >= 1" }
+        require(reservedForegroundStreams in 0 until maxGlobalStreams) {
+            "reservedForegroundStreams ($reservedForegroundStreams) must be in 0 until maxGlobalStreams ($maxGlobalStreams)"
+        }
+        require(minStripeBytes >= 1L) { "minStripeBytes must be >= 1" }
+        require(logicalBlockShift in 0..14) { "logicalBlockShift ($logicalBlockShift) must be in 0..14" }
+        require(initialActiveStreams >= 1) { "initialActiveStreams must be >= 1" }
+        require(maxStreamsPerPiece >= 1) { "maxStreamsPerPiece must be >= 1" }
+        require(maxStreamsPerProvider >= 1) { "maxStreamsPerProvider must be >= 1" }
+        require(!splitBenefitMargin.isNegative) { "splitBenefitMargin must be non-negative" }
+        require(!stallTimeout.isNegative && !stallTimeout.isZero) { "stallTimeout must be > 0" }
+        require(maxDuplicateByteFraction in 0.0..1.0) {
+            "maxDuplicateByteFraction ($maxDuplicateByteFraction) must be in 0.0..1.0"
+        }
     }
 
+    internal val logicalBlockBytes: Int
+        get() = PieceCidVerifier.IN_BYTES_PER_QUAD * (1 shl logicalBlockShift)
+
+    internal val effectiveCdnPolicy: CdnPolicy
+        get() = if (includeCdnInMultiSource && cdnPolicy == CdnPolicy.FALLBACK_ONLY) {
+            CdnPolicy.BULK_ALLOWED
+        } else {
+            cdnPolicy
+        }
 }
 
 /** Summary of the on-disk cache state; analog of the Logos storage module's `space()` result. */

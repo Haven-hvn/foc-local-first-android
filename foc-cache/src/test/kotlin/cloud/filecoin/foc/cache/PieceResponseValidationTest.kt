@@ -12,10 +12,10 @@ import org.junit.Test
 
 class PieceResponseValidationTest {
 
-    // Real 351,360,513-byte PieceCIDv2 (Moby - Ambient 23 CAR).
+    // Real 350,787,073-byte PieceCIDv2 (height=24, padding=181,889,535 -> 2^22 * 127 - padding).
     private val realPieceCidV2 =
         "bafkzcibf77j52vqyojxnzfkmak5jozsa6kabjbx6hhgos35upvqk7jfdpnbc7eayjq2q"
-    private val realPieceSize = 351_360_513L
+    private val realPieceSize = 350_787_073L
 
     @Test
     fun `pieceCidV2RawSize decodes real PieceCIDv2`() {

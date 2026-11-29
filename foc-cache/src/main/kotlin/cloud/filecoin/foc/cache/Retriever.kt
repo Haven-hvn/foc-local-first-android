@@ -48,6 +48,15 @@ interface Retriever {
     }
 
     /**
+     * Priority-aware retrieval hook invoked by [NetworkStore] with a live [TransferControl]
+     * handle so shared transfers can respond to priority promotion. Defaults to [fetchTo] so
+     * existing custom [Retriever] implementations keep working unchanged.
+     */
+    suspend fun fetchTo(ref: PieceRef, target: File, control: TransferControl) {
+        fetchTo(ref, target)
+    }
+
+    /**
      * Return true iff [ref] can be served right now, without downloading the piece.
      *
      * Called only on a local cache miss; not called if the local store already has the

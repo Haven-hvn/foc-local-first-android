@@ -3,22 +3,27 @@ package cloud.filecoin.foc.cache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * "Network on miss" side of the local-first design. Implements the three
@@ -26,66 +31,61 @@ import java.util.concurrent.TimeUnit
  * https://docs.filecoin.cloud/core-concepts/retrieval/ :
  *
  *   1. **Direct SP `/piece` retrieval** (default): `GET {serviceUrl}/piece/{pieceCid}`.
- *      No egress charge. Latency in the seconds.
- *   2. **FilBeam CDN `/piece` retrieval** (opt-in via `withCDN`):
+ *      No egress charge. Supports adaptive multi-source HTTP `Range` striping across
+ *      multiple providers via [ExtentCoordinator] when piece size `>= minStripeBytes`.
+ *   2. **FilBeam CDN `/piece` retrieval** (opt-in via `withCDN` and governed by [CdnPolicy]):
  *      `GET https://<address>.filbeam.io/<pieceCid>` (mainnet) or
- *      `<address>.calibration.filbeam.io` (calibration). Millisecond latency,
- *      metered egress. Only attempted when [PieceRef.cdnEnabled] is true.
+ *      `<address>.calibration.filbeam.io` (calibration). Metered egress; excluded from
+ *      bulk multi-source striping unless [CdnPolicy.BULK_ALLOWED] is configured.
  *   3. **IPFS `/ipfs` retrieval** (opt-in via `withIPFSIndexing`):
- *      Trustless Gateway on SPs (`{serviceUrl}/ipfs/{unixFsRoot}`) and, via
- *      [ProviderResolver], gateways discovered by Delegated Routing v1 over
- *      Amino DHT and IPNI. Only attempted when [PieceRef.ipfsIndexed] is true
- *      and a [PieceRef.unixFsRoot] is present.
+ *      Single-stream fallback path (never striped with raw CAR `/piece` ranges).
  *
- * ### Hedged retrieval
+ * ### Integrity Verification
  *
- * FOC uploads land on ≥2 SPs (pricing minimum: `$2.50/TiB/month/copy, minimum
- * 2 copies`). We race all applicable candidates in parallel with a small
- * `hedgeDelay` staircase and cancel losers, matching `synapse.download`'s
- * "SP-agnostic, probes providers in parallel" behavior described in the doc.
- * If `withCDN` is on, the FilBeam URL is placed at the front of the race — the
- * doc explicitly says "Setting `withCDN` races a FilBeam lookup alongside the
- * provider probes, so whichever path responds first wins."
- *
- * ### PieceCID verification (TODO)
- *
- * The FOC doc says: "Because the identifier is derived from the bytes, a client
- * can recompute the PieceCID of whatever it receives and confirm it matches
- * what was requested. The Synapse SDK does this automatically on every
- * download." **This implementation does not verify yet.** See README caveats.
- * Verification is required for parity and is queued for a follow-up.
+ * When [Config.verifyPieceCid] is enabled (default), [PieceRef.pieceCid] is validated
+ * up-front before any network request, and every retrieval path—multi-source SP striping,
+ * single-stream SP, IPFS gateway, or FilBeam CDN fallback—is cryptographically verified
+ * against its FRC-0069 `fr32-sha256-trunc254-padbintree` Merkle root before succeeding.
  */
-@OptIn(ExperimentalCoroutinesApi::class) // CompletableDeferred.getCompleted
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class RemoteStore(
     private val config: Config,
     private val resolver: ProviderResolver? =
         if (config.enableProviderLookup)
             ProviderResolver(config.routingEndpoint, config.routingTimeout.toMillis())
         else null,
+    internal val scheduler: TransferScheduler =
+        TransferScheduler(config.maxGlobalStreams, config.reservedForegroundStreams),
+    internal val endpointStats: EndpointStats = EndpointStats(),
 ) : Retriever {
 
-    // No callTimeout: bodies stream to disk and a large piece can legitimately take minutes.
-    // connect + read (inactivity) timeouts still bound a dead or stalled provider.
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(config.fetchTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .readTimeout(config.fetchTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .build()
 
-    /** Short-lived client for the availability probe; a dead candidate must not stall it. */
     private val probeHttp: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(config.routingTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .readTimeout(config.routingTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .callTimeout(config.routingTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .build()
 
-    /** On-chain SP-registry resolver, used when a [PieceRef] has no explicit providers. */
-    private val registry: FilecoinRegistry by lazy { FilecoinRegistry(config) }
+    internal val registry: FilecoinRegistry by lazy {
+        FilecoinRegistry(config, endpointStats = endpointStats)
+    }
 
-    /**
-     * Best-effort pre-fill of the on-chain SP-registry cache for [chains], so the first
-     * piece miss after app start is not the call that pays for the registry read.
-     * No per-piece probes are done; failures are swallowed.
-     */
+    private val extentCoordinator: ExtentCoordinator by lazy {
+        ExtentCoordinator(
+            config = config,
+            http = http,
+            scheduler = scheduler,
+            endpointStats = endpointStats,
+        )
+    }
+
+    @Volatile
+    internal var lastMultiSourceSummary: MultiSourceSummary? = null
+
     internal suspend fun warmup(chains: List<FocChain>) {
         if (!config.enableChainProviderResolution) return
         for (chain in chains) {
@@ -93,56 +93,52 @@ internal class RemoteStore(
         }
     }
 
-    /**
-     * Headers-only availability check. Races the same candidates, in the same order and
-     * with the same 2xx win condition, as [fetchTo] — then closes the winning response
-     * without reading its body. A piece this returns false for is a piece [fetchTo]
-     * could not have served either (modulo a mid-body failure or the piece vanishing
-     * between the two calls), and a true costs no body download and no egress beyond
-     * the request itself.
-     *
-     * Writer-independent refs take a faster path: [FilecoinRegistry.findAnyProvider]
-     * HEAD-probes providers in parallel and returns the first one that serves the
-     * piece, then this returns true. It deliberately does not run a second GET race
-     * over the resolved provider — the HEAD already proved the piece is served, and
-     * repeating it is what made the pre-disclosure check wait for the whole registry.
-     * FilBeam is still checked first when enabled, since it is the fastest candidate.
-     *
-     * Deliberately a GET decided on headers, not HEAD or a Range request, for explicit
-     * candidates: the win condition must be exactly the one the real fetch uses, and
-     * neither HEAD nor Range support is guaranteed by every candidate endpoint.
-     */
     override suspend fun probe(ref: PieceRef): Boolean = withContext(Dispatchers.IO) {
         coroutineScope {
+            val policy = config.effectiveCdnPolicy
+            val beam = if (ref.cdnEnabled && policy != CdnPolicy.DISABLED) ref.filBeamUrl else null
+
+            if (beam != null && policy == CdnPolicy.BULK_ALLOWED && probeUrl(beam, ref.pieceCid)) {
+                return@coroutineScope true
+            }
+
             val registryJob = if (ref.providerServiceUrls.isEmpty() && config.enableChainProviderResolution) {
                 async { registry.findAnyProvider(ref.chain, ref.pieceCid) }
             } else {
                 null
             }
 
-            // FilBeam first: millisecond latency when it works, and it is already the
-            // first candidate the fetch race would try.
-            val beam = ref.filBeamUrl
-            if (beam != null && probeUrl(beam, ref.pieceCid)) {
-                registryJob?.cancel()
-                return@coroutineScope true
-            }
-
             if (registryJob?.await() != null) return@coroutineScope true
 
-            // Explicit SPs, IPFS, and (when disabled above) anything else that is not
-            // the on-chain registry. No registry probe is repeated here.
-            val candidates = buildCandidates(ref, includeRegistry = false)
-            if (candidates.isEmpty()) return@coroutineScope false
-            val winner = hedgedRace(candidates, ref.pieceCid, mutableListOf()) ?: return@coroutineScope false
-            winner.second.close()
-            true
+            val explicitPrimary = buildExplicitPrimaryUrls(ref) + buildIpfsCandidateUrls(ref)
+            if (explicitPrimary.isNotEmpty()) {
+                val winner = downloadOrProbeHeaderWinner(
+                    initialCandidates = endpointStats.rankUrls(explicitPrimary).map { Candidate(it, 0L) },
+                    pieceCid = ref.pieceCid,
+                    errors = mutableListOf(),
+                )
+                if (winner != null) {
+                    winner.second.close()
+                    return@coroutineScope true
+                }
+            }
+
+            beam != null && probeUrl(beam, ref.pieceCid)
         }
     }
 
     private fun probeUrl(url: String, pieceCid: String): Boolean = try {
-        probeHttp.newCall(Request.Builder().url(url).get().build()).execute().use {
-            validatePieceResponseHeaders(it, pieceCid) == null
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept-Encoding", "identity")
+            .get()
+            .build()
+        val startedNs = System.nanoTime()
+        probeHttp.newCall(req).execute().use { resp ->
+            val rttMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+            val ok = validatePieceResponseHeaders(resp, pieceCid) == null
+            if (ok) endpointStats.recordHeaderSuccess(url, rttMs, resp.protocol)
+            ok
         }
     } catch (_: Exception) {
         false
@@ -151,202 +147,557 @@ internal class RemoteStore(
     override suspend fun fetch(ref: PieceRef): ByteArray = withContext(Dispatchers.IO) {
         val tmp = File.createTempFile("foc-", ".fetch", config.cacheDir.apply { mkdirs() })
         try {
-            fetchTo(ref, tmp)
+            fetchTo(ref, tmp, TransferControl(TransferPriority.FOREGROUND))
             tmp.readBytes()
         } finally {
             tmp.delete()
         }
     }
 
-    /**
-     * Races the candidates on response headers, then streams the winner's body into [target].
-     * If the winner fails mid-body, the race is re-run over the remaining candidates.
-     */
-    override suspend fun fetchTo(ref: PieceRef, target: File): Unit = withContext(Dispatchers.IO) {
-        val errors = mutableListOf<String>()
-        val candidates = buildCandidates(ref).toMutableList()
+    override suspend fun fetchTo(ref: PieceRef, target: File) {
+        fetchTo(ref, target, TransferControl(TransferPriority.FOREGROUND))
+    }
 
-        if (candidates.isEmpty()) {
-            throw PieceUnavailableException(
-                "No candidate endpoints for piece ${ref.pieceCid} " +
+    override suspend fun fetchTo(
+        ref: PieceRef,
+        target: File,
+        control: TransferControl,
+    ): Unit = withContext(Dispatchers.IO) {
+        val parsedCid = if (config.verifyPieceCid) {
+            PieceCidVerifier.parsePieceCidV2(ref.pieceCid)
+        } else {
+            PieceCidVerifier.parsePieceCidV2OrNull(ref.pieceCid)
+        }
+
+        scheduler.withPermit(control) {
+            val policy = config.effectiveCdnPolicy
+            val beamUrl = if (ref.cdnEnabled && policy != CdnPolicy.DISABLED) ref.filBeamUrl else null
+            val includeBeamInRawPool = beamUrl != null && policy == CdnPolicy.BULK_ALLOWED
+
+            val explicitRawUrls = LinkedHashSet<String>()
+            if (includeBeamInRawPool) {
+                explicitRawUrls += beamUrl
+            }
+            explicitRawUrls += buildExplicitPrimaryUrls(ref)
+            val rankedInitialRaw = endpointStats.rankUrls(explicitRawUrls, parsedCid?.rawSize ?: 1_040_384L)
+
+            val canStreamRegistry = ref.providerServiceUrls.isEmpty() && config.enableChainProviderResolution
+            val ipfsUrls = buildIpfsCandidateUrls(ref)
+
+            val fallbackBeamUrl = if (beamUrl != null && !includeBeamInRawPool) beamUrl else null
+
+            if (rankedInitialRaw.isEmpty() && !canStreamRegistry && ipfsUrls.isEmpty() && fallbackBeamUrl == null) {
+                throw PieceUnavailableException(
+                    "No candidate endpoints for piece ${ref.pieceCid} " +
                         "(providers=${ref.providerServiceUrls.size}, " +
                         "cdn=${ref.cdnEnabled}, ipfs=${ref.ipfsIndexed})",
-            )
-        }
-        val total = candidates.size
-        val expectedSize = pieceCidV2RawSize(ref.pieceCid)
+                )
+            }
 
-        while (candidates.isNotEmpty()) {
-            val (url, response) = hedgedRace(candidates, ref.pieceCid, errors) ?: break
-            candidates.remove(url)
-            try {
-                val written = response.use { resp ->
-                    val body = resp.body ?: throw IOException("Empty response body")
-                    body.byteStream().use { input ->
-                        target.outputStream().use { out -> input.copyTo(out, BODY_BUFFER) }
-                    }
+            val errors = mutableListOf<String>()
+            val integrityFailures = mutableListOf<PieceIntegrityMismatchException>()
+            val expectedSize = parsedCid?.rawSize
+            val knownPieceBytes = expectedSize ?: ref.size.takeIf { it > 0L }
+
+            val useMultiSource = config.enableMultiSource &&
+                knownPieceBytes != null &&
+                knownPieceBytes >= config.minStripeBytes &&
+                (rankedInitialRaw.isNotEmpty() || canStreamRegistry)
+
+            // ---------------------------------------------------------- Pool 1: Raw /piece endpoints
+            if (useMultiSource) {
+                val collectedRawUrls = LinkedHashSet<String>(rankedInitialRaw)
+                val rawUrlFlow: Flow<String>? = if (canStreamRegistry) {
+                    registry.discoverProviders(ref.chain, ref.pieceCid)
+                        .map { p ->
+                            val u = pieceUrl(p.serviceUrl, ref.pieceCid)
+                            synchronized(collectedRawUrls) { collectedRawUrls += u }
+                            u
+                        }
+                } else {
+                    null
                 }
-                if (expectedSize != null && written != expectedSize) {
-                    throw IOException("Body length mismatch (got $written, expected $expectedSize)")
-                }
-                return@withContext
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: IOException) {
-                recordError(errors, "$url -> body failed: ${e.javaClass.simpleName}: ${e.message}")
-            }
-        }
 
-        throw PieceUnavailableException(
-            "No endpoint could serve piece ${ref.pieceCid} " +
-                    "($total candidates). Attempts: " +
-                    errors.joinToString("; "),
-        )
-    }
-
-    // -------------------------------------------------- candidate assembly
-
-    private suspend fun buildCandidates(ref: PieceRef, includeRegistry: Boolean = true): List<String> {
-        val out = LinkedHashSet<String>()
-
-        // 1. FilBeam first when cdnEnabled — millisecond latency wins the race
-        //    on cache hits. Placed first so the staircase gives it the head start.
-        ref.filBeamUrl?.let { out += it }
-
-        // 2. Direct SP /piece — the default path, all copies.
-        val explicitProviders = ref.providerServiceUrls
-        val providerBases = if (explicitProviders.isNotEmpty()) {
-            explicitProviders
-        } else if (includeRegistry && config.enableChainProviderResolution) {
-            // Writer-independent: the entity carries no provider list (the common
-            // case for third-party uploaders), so resolve the piece's providers
-            // from the on-chain registry for its network and keep the ones that
-            // actually serve it. A resolution from an earlier probe is reused here,
-            // so an availability check and the fetch that follows do not each walk
-            // the whole registry. Falls back to empty (→ no SP candidates) on any
-            // chain/probe failure, leaving the CDN/IPFS paths intact.
-            // findProviders reuses a complete cached resolution and upgrades a partial
-            // availability result, so the fetch gets a hedged list without paying for
-            // the registry read again.
-            registry.findProviders(ref.chain, ref.pieceCid).map { it.serviceUrl }
-        } else {
-            emptyList()
-        }
-        for (sp in providerBases) {
-            out += pieceUrl(sp, ref.pieceCid)
-        }
-
-        // 3. IPFS retrieval — only when the data set was uploaded with
-        //    withIPFSIndexing (per the doc: "opt-in per data set"). Otherwise
-        //    UnixFS isn't guaranteed to be indexed and we should not spend a
-        //    round trip on it.
-        val ipfsRoot = ref.unixFsRoot
-        if (ref.ipfsIndexed && ipfsRoot != null) {
-            //   3a. Explicit SP /ipfs endpoints (Curio serves both /piece and /ipfs).
-            for (sp in ref.providerServiceUrls) {
-                out += ipfsUrl(sp, ipfsRoot)
-            }
-            //   3b. Explicit trustless gateways.
-            for (gw in ref.trustlessGateways) {
-                out += ipfsUrl(gw, ipfsRoot)
-            }
-            //   3c. Gateways discovered via Delegated Routing v1 (Amino DHT + IPNI).
-            if (resolver != null) {
-                for (origin in resolver.findGatewayUrls(ipfsRoot)) {
-                    out += ipfsUrl(origin, ipfsRoot)
-                }
-            }
-        }
-
-        return out.toList()
-    }
-
-    // -------------------------------------------------- hedged race
-
-    /**
-     * Race [candidates] with hedged parallelism on **response headers**. Returns the first 2xx
-     * response, still open, together with its URL; every other call is cancelled. The caller owns
-     * (and must close) the returned response. Every attempt records its outcome in [errors].
-     *
-     * Deciding the winner on headers rather than on the full body means losers stop before they
-     * download anything, and the body can be streamed to disk instead of buffered.
-     */
-    private suspend fun hedgedRace(
-        candidates: List<String>,
-        pieceCid: String,
-        errors: MutableList<String>,
-    ): Pair<String, Response>? = coroutineScope {
-        val winner = CompletableDeferred<Pair<String, Response>>()
-        val permits = Semaphore(config.maxParallelFetches.coerceAtLeast(1))
-        val calls = java.util.concurrent.ConcurrentHashMap<String, Call>()
-        val jobs = mutableListOf<Job>()
-
-        for ((index, url) in candidates.withIndex()) {
-            jobs += launch {
                 try {
-                    val stagger = config.hedgeDelay.toMillis() * index
-                    if (stagger > 0) delay(stagger)
-                    if (winner.isCompleted) return@launch
-                    permits.withPermit {
-                        if (winner.isCompleted) return@withPermit
-                        try {
-                            val call = http.newCall(Request.Builder().url(url).get().build())
-                            calls[url] = call
-                            val resp = call.execute()
-                            val rejection = validatePieceResponseHeaders(resp, pieceCid)
-                            when {
-                                rejection != null -> {
-                                    resp.close()
-                                    recordError(errors, "$url -> $rejection")
-                                }
-                                !winner.complete(url to resp) -> resp.close() // lost the race
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (e: Exception) {
-                            recordError(errors, "$url -> ${e.javaClass.simpleName}: ${e.message}")
+                    val summary = extentCoordinator.download(
+                        pieceCid = ref.pieceCid,
+                        parsedCid = parsedCid,
+                        totalBytes = knownPieceBytes,
+                        target = target,
+                        control = control,
+                        initialUrls = rankedInitialRaw,
+                        discoveryFlow = rawUrlFlow,
+                    )
+                    control.multiSourceSummary = summary
+                    lastMultiSourceSummary = summary
+                    return@withPermit
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (msMismatch: MultiSourceIntegrityFailure) {
+                    target.delete()
+                    val contributors = msMismatch.contributors
+                    val allKnownRaw = synchronized(collectedRawUrls) { collectedRawUrls.toList() }
+
+                    val recoveryCandidates: List<Candidate> = if (contributors.size == 1) {
+                        val culprit = contributors.single()
+                        endpointStats.recordSoloCorruption(culprit)
+                        recordError(errors, "$culprit -> solo multi-source root mismatch")
+                        endpointStats.rankUrls(allKnownRaw.filter { it != culprit }).map { Candidate(it, 0L) }
+                    } else {
+                        // Multi-provider mismatch does NOT localize which contributor sent bad bytes:
+                        // mark contributors mildly suspect, try non-contributors first, then solo-verify
+                        // contributors one by one so any honest provider recovers cleanly.
+                        contributors.forEach { endpointStats.recordMultiSourceSuspect(it) }
+                        recordError(errors, "multi-source root mismatch across ${contributors.size} contributors; running solo recovery")
+                        val nonContributors = endpointStats.rankUrls(allKnownRaw.filter { it !in contributors })
+                        val orderedContributors = endpointStats.rankUrls(contributors)
+                        (nonContributors + orderedContributors).map { Candidate(it, 0L) }
+                    }
+
+                    if (recoveryCandidates.isNotEmpty() &&
+                        downloadSingleStreamReactive(
+                            initialCandidates = recoveryCandidates,
+                            discoveryFlow = null,
+                            pieceCid = ref.pieceCid,
+                            parsedCid = parsedCid,
+                            expectedSize = expectedSize,
+                            target = target,
+                            control = control,
+                            errors = errors,
+                            integrityFailures = integrityFailures,
+                        )
+                    ) {
+                        return@withPermit
+                    }
+                    if (integrityFailures.isEmpty()) {
+                        integrityFailures += PieceIntegrityMismatchException(msMismatch.message ?: "PieceCIDv2 root mismatch")
+                    }
+                } catch (unavailable: PieceUnavailableException) {
+                    target.delete()
+                    recordError(errors, unavailable.message ?: "multi-source failed")
+                    // If raw SPs exist but rejected Range sub-requests with 200 OK, fall back to
+                    // verified whole-piece 200 OK download before spending metered CDN or failing.
+                    val nonRangeRaw = synchronized(collectedRawUrls) {
+                        collectedRawUrls.filter {
+                            endpointStats.snapshot(it).rangeCapability == RangeCapability.UNSUPPORTED_200
                         }
                     }
-                } catch (_: CancellationException) {
-                    // Losing branches are cancelled; not an error.
+                    if (nonRangeRaw.isNotEmpty() &&
+                        downloadSingleStreamReactive(
+                            initialCandidates = endpointStats.rankUrls(nonRangeRaw).map { Candidate(it, 0L) },
+                            discoveryFlow = null,
+                            pieceCid = ref.pieceCid,
+                            parsedCid = parsedCid,
+                            expectedSize = expectedSize,
+                            target = target,
+                            control = control,
+                            errors = errors,
+                            integrityFailures = integrityFailures,
+                        )
+                    ) {
+                        return@withPermit
+                    }
+                }
+            } else if (rankedInitialRaw.isNotEmpty() || canStreamRegistry) {
+                val initialSingle = ArrayList<Candidate>()
+                rankedInitialRaw.forEach { initialSingle += Candidate(it, 0L) }
+
+                // Under LATENCY_ASSIST on FOREGROUND small-piece reads, allow FilBeam to join after delay
+                var latencyAssistIncluded = false
+                if (fallbackBeamUrl != null &&
+                    policy == CdnPolicy.LATENCY_ASSIST &&
+                    control.priority == TransferPriority.FOREGROUND &&
+                    (initialSingle.isNotEmpty() || canStreamRegistry)
+                ) {
+                    initialSingle += Candidate(fallbackBeamUrl, extraDelayMs = config.cdnLatencyAssistDelay.toMillis())
+                    latencyAssistIncluded = true
+                }
+
+                val streamFlow: Flow<Candidate>? = if (canStreamRegistry) {
+                    registry.discoverProviders(ref.chain, ref.pieceCid)
+                        .map { Candidate(pieceUrl(it.serviceUrl, ref.pieceCid), 0L) }
+                } else {
+                    null
+                }
+
+                if (downloadSingleStreamReactive(
+                        initialCandidates = initialSingle,
+                        discoveryFlow = streamFlow,
+                        pieceCid = ref.pieceCid,
+                        parsedCid = parsedCid,
+                        expectedSize = expectedSize,
+                        target = target,
+                        control = control,
+                        errors = errors,
+                        integrityFailures = integrityFailures,
+                    )
+                ) {
+                    return@withPermit
+                }
+
+                // Avoid re-running fallbackBeamUrl below if LATENCY_ASSIST already tried it and failed
+                if (latencyAssistIncluded && ipfsUrls.isEmpty()) {
+                    target.delete()
+                    if (integrityFailures.isNotEmpty()) throw integrityFailures.last()
+                    throw PieceUnavailableException(
+                        "No endpoint could serve piece ${ref.pieceCid}. Attempts: ${errors.joinToString("; ")}",
+                    )
+                }
+            }
+
+            // ---------------------------------------------------------- Pool 2: IPFS single-stream fallback
+            if (ipfsUrls.isNotEmpty()) {
+                val ipfsCandidates = endpointStats.rankUrls(ipfsUrls).map { Candidate(it, 0L) }
+                if (downloadSingleStreamReactive(
+                        initialCandidates = ipfsCandidates,
+                        discoveryFlow = null,
+                        pieceCid = ref.pieceCid,
+                        parsedCid = parsedCid,
+                        expectedSize = expectedSize,
+                        target = target,
+                        control = control,
+                        errors = errors,
+                        integrityFailures = integrityFailures,
+                    )
+                ) {
+                    return@withPermit
+                }
+            }
+
+            // ---------------------------------------------------------- Pool 3: Metered CDN fallback
+            if (fallbackBeamUrl != null) {
+                if (downloadSingleStreamReactive(
+                        initialCandidates = listOf(Candidate(fallbackBeamUrl, 0L)),
+                        discoveryFlow = null,
+                        pieceCid = ref.pieceCid,
+                        parsedCid = parsedCid,
+                        expectedSize = expectedSize,
+                        target = target,
+                        control = control,
+                        errors = errors,
+                        integrityFailures = integrityFailures,
+                    )
+                ) {
+                    return@withPermit
+                }
+            }
+
+            target.delete()
+            if (integrityFailures.isNotEmpty()) {
+                throw integrityFailures.last()
+            }
+            throw PieceUnavailableException(
+                "No endpoint could serve piece ${ref.pieceCid}. Attempts: ${errors.joinToString("; ")}",
+            )
+        }
+    }
+
+    private data class Candidate(val url: String, val extraDelayMs: Long)
+
+    // -------------------------------------------------- reactive single-stream downloader
+
+    /**
+     * Streams candidates reactively (starting at `t = 0` on the first available or discovered SP
+     * without waiting for slower registry probes) and fails over across candidates on mid-body
+     * or solo integrity failure.
+     */
+    private suspend fun downloadSingleStreamReactive(
+        initialCandidates: List<Candidate>,
+        discoveryFlow: Flow<Candidate>?,
+        pieceCid: String,
+        parsedCid: ParsedPieceCidV2?,
+        expectedSize: Long?,
+        target: File,
+        control: TransferControl,
+        errors: MutableList<String>,
+        integrityFailures: MutableList<PieceIntegrityMismatchException>,
+    ): Boolean = coroutineScope {
+        val poolLock = Any()
+        val known = ArrayList<Candidate>(initialCandidates)
+        val seenUrls = HashSet<String>(initialCandidates.map { it.url })
+        val triedUrls = HashSet<String>()
+        var discoveryDone = (discoveryFlow == null)
+        val arrivalSignal = Channel<Unit>(Channel.CONFLATED)
+
+        val discoveryJob = discoveryFlow?.let { flow ->
+            launch {
+                try {
+                    flow.collect { cand ->
+                        val added = synchronized(poolLock) {
+                            if (seenUrls.add(cand.url)) {
+                                // Insert discovered SPs ahead of any delayed LATENCY_ASSIST CDN entry
+                                val delayedIdx = known.indexOfFirst { it.extraDelayMs > 0L }
+                                if (delayedIdx >= 0) known.add(delayedIdx, cand) else known.add(cand)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (added) arrivalSignal.trySend(Unit)
+                    }
+                } finally {
+                    synchronized(poolLock) { discoveryDone = true }
+                    arrivalSignal.trySend(Unit)
                 }
             }
         }
 
-        val everyoneDone = launch {
-            jobs.joinAll()
-            if (!winner.isCompleted) winner.completeExceptionally(NoWinner)
+        try {
+            while (true) {
+                val winnerPair = raceNextUntriedHeaderWinner(
+                    poolLock = poolLock,
+                    known = known,
+                    triedUrls = triedUrls,
+                    isDiscoveryDone = { synchronized(poolLock) { discoveryDone } },
+                    arrivalSignal = arrivalSignal,
+                    pieceCid = pieceCid,
+                    errors = errors,
+                ) ?: return@coroutineScope false
+
+                val (candidate, response, headerRttMs) = winnerPair
+                val streamSlot = endpointStats.acquireStreamSlot(candidate.url)
+                val closeOnCancel = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { response.close() }
+                }
+
+                try {
+                    var hasher: PieceTreeHasher? = null
+                    val bodyStartNs = System.nanoTime()
+                    val written = response.use { resp ->
+                        val body = resp.body ?: throw IOException("Empty response body")
+                        body.byteStream().use { input ->
+                            target.outputStream().use { fileOut ->
+                                if (config.verifyPieceCid && parsedCid != null) {
+                                    val verifying = VerifyingOutputStream(fileOut)
+                                    hasher = verifying.hasher
+                                    input.copyTo(verifying, BODY_BUFFER)
+                                } else {
+                                    input.copyTo(fileOut, BODY_BUFFER)
+                                }
+                            }
+                        }
+                    }
+                    if (kotlin.coroutines.coroutineContext[Job]?.isCancelled == true) {
+                        throw CancellationException("Transfer cancelled during body stream")
+                    }
+                    if (expectedSize != null && written != expectedSize) {
+                        throw IOException("Body length mismatch (got $written, expected $expectedSize)")
+                    }
+                    if (config.verifyPieceCid && parsedCid != null) {
+                        PieceCidVerifier.verifyHasherResult(parsedCid, hasher!!)
+                        control.verifiedByRetriever = true
+                    }
+                    val bodyMs = ((System.nanoTime() - bodyStartNs) / 1_000_000L).coerceAtLeast(1L)
+                    endpointStats.recordTransferSuccess(
+                        url = candidate.url,
+                        bytes = written,
+                        headerRttMs = headerRttMs,
+                        bodyDurationMs = bodyMs,
+                        protocol = response.protocol,
+                        wasRange206 = false,
+                    )
+                    return@coroutineScope true
+                } catch (ce: CancellationException) {
+                    target.delete()
+                    throw ce
+                } catch (mismatch: PieceIntegrityMismatchException) {
+                    target.delete()
+                    endpointStats.recordSoloCorruption(candidate.url)
+                    integrityFailures += mismatch
+                    recordError(errors, "${candidate.url} -> ${mismatch.javaClass.simpleName}: ${mismatch.message}")
+                } catch (e: IOException) {
+                    target.delete()
+                    if (kotlin.coroutines.coroutineContext[Job]?.isCancelled == true) {
+                        throw CancellationException("Transfer cancelled").apply { initCause(e) }
+                    }
+                    endpointStats.recordTransientFailure(candidate.url)
+                    recordError(errors, "${candidate.url} -> body failed: ${e.javaClass.simpleName}: ${e.message}")
+                } finally {
+                    closeOnCancel?.dispose()
+                    streamSlot.close()
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } finally {
+            discoveryJob?.cancel()
+        }
+    }
+
+    private data class HeaderWinner(val candidate: Candidate, val response: Response, val headerRttMs: Long)
+
+    private suspend fun raceNextUntriedHeaderWinner(
+        poolLock: Any,
+        known: List<Candidate>,
+        triedUrls: MutableSet<String>,
+        isDiscoveryDone: () -> Boolean,
+        arrivalSignal: Channel<Unit>,
+        pieceCid: String,
+        errors: MutableList<String>,
+    ): HeaderWinner? = coroutineScope {
+        val winner = CompletableDeferred<HeaderWinner>()
+        val permits = Semaphore(config.maxParallelFetches.coerceAtLeast(1))
+        val calls = ConcurrentHashMap<Candidate, Call>()
+        val launchedUrls = HashSet<String>()
+        var nextStaggerSlot = 0
+        val activeBranchCount = AtomicInteger(0)
+        val branchJobs = ArrayList<Job>()
+
+        fun launchPendingBranches() {
+            val toLaunch = synchronized(poolLock) {
+                val out = ArrayList<Pair<Candidate, Int>>()
+                for (c in known) {
+                    if (c.url !in triedUrls && launchedUrls.add(c.url)) {
+                        val slot = if (c.extraDelayMs > 0L) 0 else nextStaggerSlot++
+                        out += c to slot
+                    }
+                }
+                out
+            }
+            for ((cand, staggerIndex) in toLaunch) {
+                activeBranchCount.incrementAndGet()
+                val job = launch {
+                    try {
+                        val stagger = if (cand.extraDelayMs > 0L) {
+                            cand.extraDelayMs
+                        } else {
+                            config.hedgeDelay.toMillis() * staggerIndex
+                        }
+                        if (stagger > 0L) delay(stagger)
+                        if (winner.isCompleted) return@launch
+                        permits.withPermit {
+                            if (winner.isCompleted) return@withPermit
+                            val req = Request.Builder()
+                                .url(cand.url)
+                                .header("Accept-Encoding", "identity")
+                                .get()
+                                .build()
+                            val call = http.newCall(req)
+                            calls[cand] = call
+                            val startedNs = System.nanoTime()
+                            try {
+                                val resp = call.execute()
+                                val rttMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                                val rejection = validatePieceResponseHeaders(resp, pieceCid)
+                                when {
+                                    rejection != null -> {
+                                        if (resp.code == 429) {
+                                            val retrySec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                                            endpointStats.recordRateLimit(cand.url, retrySec?.times(1000L))
+                                        } else if (resp.code >= 500) {
+                                            endpointStats.recordTransientFailure(cand.url)
+                                        }
+                                        resp.close()
+                                        synchronized(poolLock) { triedUrls += cand.url }
+                                        recordError(errors, "${cand.url} -> $rejection")
+                                    }
+                                    !winner.complete(HeaderWinner(cand, resp, rttMs)) -> resp.close()
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                if (!call.isCanceled()) {
+                                    endpointStats.recordTransientFailure(cand.url)
+                                    synchronized(poolLock) { triedUrls += cand.url }
+                                    recordError(errors, "${cand.url} -> ${e.javaClass.simpleName}: ${e.message}")
+                                }
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        // Losing branch cancelled.
+                    } finally {
+                        activeBranchCount.decrementAndGet()
+                        arrivalSignal.trySend(Unit)
+                    }
+                }
+                branchJobs += job
+            }
         }
 
-        val result = try {
-            winner.await()
+        val watcher = launch {
+            while (!winner.isCompleted) {
+                launchPendingBranches()
+                val done = synchronized(poolLock) {
+                    isDiscoveryDone() &&
+                        known.all { it.url in triedUrls || it.url in launchedUrls } &&
+                        activeBranchCount.get() == 0
+                }
+                if (done) {
+                    if (!winner.isCompleted) winner.completeExceptionally(NoWinner)
+                    break
+                }
+                arrivalSignal.receive()
+            }
+        }
+
+        try {
+            val won = winner.await()
+            synchronized(poolLock) { triedUrls += won.candidate.url }
+            won
         } catch (_: NoWinner) {
             null
         } finally {
-            // execute() blocks and ignores coroutine cancellation, so cancel the calls themselves.
-            val won = if (winner.isCompleted && !winner.isCancelled) runCatching { winner.getCompleted().first }.getOrNull() else null
-            calls.forEach { (url, call) -> if (url != won) call.cancel() }
-            jobs.forEach { it.cancel() }
-            everyoneDone.cancel()
+            val wonCand = if (winner.isCompleted && !winner.isCancelled) {
+                runCatching { winner.getCompleted().candidate }.getOrNull()
+            } else {
+                null
+            }
+            calls.forEach { (cand, call) -> if (cand != wonCand) call.cancel() }
+            branchJobs.forEach { it.cancel() }
+            watcher.cancel()
         }
-        result
+    }
+
+    private suspend fun downloadOrProbeHeaderWinner(
+        initialCandidates: List<Candidate>,
+        pieceCid: String,
+        errors: MutableList<String>,
+    ): Pair<Candidate, Response>? {
+        val poolLock = Any()
+        val tried = HashSet<String>()
+        val signal = Channel<Unit>(Channel.CONFLATED)
+        signal.trySend(Unit)
+        return raceNextUntriedHeaderWinner(
+            poolLock = poolLock,
+            known = initialCandidates,
+            triedUrls = tried,
+            isDiscoveryDone = { true },
+            arrivalSignal = signal,
+            pieceCid = pieceCid,
+            errors = errors,
+        )?.let { it.candidate to it.response }
+    }
+
+    // -------------------------------------------------- candidate URL builders
+
+    private fun buildExplicitPrimaryUrls(ref: PieceRef): List<String> =
+        ref.providerServiceUrls.map { pieceUrl(it, ref.pieceCid) }
+
+    private suspend fun buildIpfsCandidateUrls(ref: PieceRef): List<String> {
+        val ipfsRoot = ref.unixFsRoot ?: return emptyList()
+        if (!ref.ipfsIndexed) return emptyList()
+        val out = LinkedHashSet<String>()
+        for (sp in ref.providerServiceUrls) {
+            out += ipfsUrl(sp, ipfsRoot)
+        }
+        for (gw in ref.trustlessGateways) {
+            out += ipfsUrl(gw, ipfsRoot)
+        }
+        if (resolver != null) {
+            for (origin in resolver.findGatewayUrls(ipfsRoot)) {
+                out += ipfsUrl(origin, ipfsRoot)
+            }
+        }
+        return out.toList()
     }
 
     private fun recordError(errors: MutableList<String>, msg: String) {
         synchronized(errors) { errors.add(msg) }
     }
 
-    // -------------------------------------------------- url builders
-
-    /** Direct SP `/piece` endpoint per the FOC Retrieval doc. */
     private fun pieceUrl(base: String, pieceCid: String): String =
         joinUrl(base, "/piece/$pieceCid")
 
-    /**
-     * SP `/ipfs` trustless-gateway endpoint per the FOC Retrieval doc. Curio
-     * exposes both `/piece` and `/ipfs`; the latter serves an IPFS trustless
-     * gateway response for the UnixFS root CID.
-     */
     private fun ipfsUrl(base: String, cid: String): String =
         joinUrl(base, "/ipfs/$cid?format=raw")
 
@@ -359,11 +710,7 @@ internal class RemoteStore(
 
 private const val BODY_BUFFER = 64 * 1024
 
-/** Internal sentinel: "everyone finished without a winner." */
 private object NoWinner : RuntimeException() { private fun readResolve(): Any = NoWinner }
-
-/** Cheap suspend-join over a list of Jobs. */
-private suspend fun List<Job>.joinAll() { for (j in this) j.join() }
 
 /** All configured endpoints failed for a given piece. */
 class PieceUnavailableException(msg: String) : RuntimeException(msg)

@@ -1,12 +1,14 @@
 package cloud.filecoin.foc.cache
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,6 +27,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Resolves a piece's retrieval service URLs from Filecoin's on-chain
@@ -61,6 +64,7 @@ internal class FilecoinRegistry(
     private val config: Config,
     private val http: OkHttpClient = defaultHttp(config),
     private val probeHttp: OkHttpClient = defaultProbeHttp(config),
+    private val endpointStats: EndpointStats = EndpointStats(),
 ) {
     /** One provider that answered a HEAD for the piece, with the base URL to use. */
     data class Provider(val id: Long, val serviceUrl: String)
@@ -109,6 +113,152 @@ internal class FilecoinRegistry(
 
     /** Registry contents for [chain], cache-aware. Used by [RemoteStore] warmup. */
     suspend fun allProviders(chain: FocChain): List<Provider> = providersFor(chain)
+
+    /**
+     * Zero-barrier streaming discovery: emits each [Provider] on [chain] immediately as its
+     * `HEAD /piece/{pieceCid}` probe succeeds (`t = 1 RTT`), without waiting for a second
+     * responder or [Config.probeTimeout].
+     *
+     *  - Cached providers in [pieceCache] are emitted first with zero network RTT; if the cached
+     *    entry is already complete (or satisfies [maxProviders]), no probes are sent.
+     *  - Remaining registry SPs are probed in [EndpointStats] responsiveness order.
+     *  - Cancelling collection early (e.g. once a transfer finishes) immediately cancels any
+     *    in-flight `HEAD` calls while preserving already-discovered providers in [pieceCache].
+     */
+    fun discoverProviders(
+        chain: FocChain,
+        pieceCid: String,
+        maxProviders: Int = config.maxStreamsPerPiece.coerceAtLeast(MIN_FETCH_PROVIDERS),
+    ): Flow<Provider> = channelFlow {
+        val target = maxProviders.coerceAtLeast(1)
+        val key = pieceKey(chain, pieceCid)
+        val emittedIds = LinkedHashSet<Long>()
+        val discovered = ArrayList<Provider>(target)
+        val lock = Any()
+
+        val cached = freshPiece(chain, pieceCid)
+        if (cached != null) {
+            val orderedCached = orderProviders(cached.providers)
+            for (provider in orderedCached) {
+                if (emittedIds.add(provider.id)) {
+                    synchronized(lock) { discovered += provider }
+                    send(provider)
+                    if (emittedIds.size >= target) return@channelFlow
+                }
+            }
+            if (cached.complete) return@channelFlow
+        }
+
+        val all = orderProviders(providersFor(chain))
+        if (all.isEmpty()) {
+            if (cached == null) {
+                pieceCache[key] = CachedPiece(emptyList(), System.currentTimeMillis(), complete = true)
+            }
+            return@channelFlow
+        }
+
+        val toProbe = all.filter { it.id !in emittedIds }
+        if (toProbe.isEmpty()) {
+            synchronized(lock) {
+                pieceCache[key] = CachedPiece(discovered.toList(), System.currentTimeMillis(), complete = true)
+            }
+            return@channelFlow
+        }
+
+        val workerCount = minOf(config.probeConcurrency.coerceAtLeast(1), toProbe.size)
+        val nextProbeIdx = AtomicInteger(0)
+        val calls = ConcurrentHashMap<Long, Call>()
+        val enough = CompletableDeferred<Unit>()
+        var probeFinished = false
+        var settledNormally = false
+
+        coroutineScope {
+            val jobs = (0 until workerCount).map {
+                launch {
+                    while (!enough.isCompleted) {
+                        val idx = nextProbeIdx.getAndIncrement()
+                        if (idx >= toProbe.size) break
+                        val provider = toProbe[idx]
+                        val call = buildProbeCall(provider, pieceCid)
+                        calls[provider.id] = call
+                        val startedNs = System.nanoTime()
+                        try {
+                            call.execute().use { response ->
+                                val rttMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                                if (validatePieceResponseHeaders(response, pieceCid) == null) {
+                                    endpointStats.recordHeaderSuccess(provider.serviceUrl, rttMs, response.protocol)
+                                    var shouldEmit = false
+                                    var reachedTarget = false
+                                    synchronized(lock) {
+                                        if (discovered.size < target && discovered.none { it.id == provider.id }) {
+                                            discovered += provider
+                                            shouldEmit = true
+                                            reachedTarget = discovered.size >= target
+                                        }
+                                    }
+                                    if (shouldEmit) {
+                                        send(provider)
+                                    }
+                                    if (reachedTarget) {
+                                        enough.complete(Unit)
+                                    }
+                                } else {
+                                    recordNonServingProbeStatus(provider.serviceUrl, response)
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            if (!call.isCanceled()) {
+                                endpointStats.recordTransientFailure(provider.serviceUrl)
+                            }
+                        } finally {
+                            calls.remove(provider.id)
+                        }
+                    }
+                }
+            }
+
+            try {
+                val allDone = CompletableDeferred<Unit>()
+                val monitor = launch {
+                    jobs.forEach { it.join() }
+                    allDone.complete(Unit)
+                }
+                try {
+                    val settled = withTimeoutOrNull(config.probeTimeout.toMillis()) {
+                        select<Boolean> {
+                            enough.onAwait { true }
+                            allDone.onAwait { true }
+                        }
+                    }
+                    probeFinished = true
+                    settledNormally = (settled == true)
+                } finally {
+                    monitor.cancel()
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                calls.values.forEach { it.cancel() }
+                val snapshot = synchronized(lock) { discovered.toList() }
+                // Only write negative empty cache entries if probes actually ran to completion/timeout;
+                // never poison pieceCache when downstream cancelled early before probes could answer.
+                if (snapshot.isNotEmpty() || probeFinished) {
+                    val isComplete = target >= MIN_FETCH_PROVIDERS && settledNormally
+                    val existingCached = freshPiece(chain, pieceCid)
+                    if (existingCached == null ||
+                        (!existingCached.complete && (isComplete || snapshot.size >= existingCached.providers.size))
+                    ) {
+                        pieceCache[key] = CachedPiece(
+                            providers = snapshot,
+                            fetchedAtMillis = System.currentTimeMillis(),
+                            complete = isComplete,
+                        )
+                    }
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
 
     private suspend fun resolve(
         chain: FocChain,
@@ -292,30 +442,43 @@ internal class FilecoinRegistry(
         } else {
             config.probeConcurrency.coerceAtLeast(1)
         }
-        val semaphore = Semaphore(concurrency)
+        val ordered = orderProviders(providers)
+        val workerCount = minOf(concurrency, ordered.size)
+        val nextProbeIdx = AtomicInteger(0)
         val calls = ConcurrentHashMap<Long, Call>()
         val enough = CompletableDeferred<Unit>()
 
         coroutineScope {
-            val jobs = providers.map { provider ->
+            val jobs = (0 until workerCount).map {
                 launch {
-                    semaphore.withPermit {
-                        if (enough.isCompleted) return@withPermit
+                    while (!enough.isCompleted) {
+                        val idx = nextProbeIdx.getAndIncrement()
+                        if (idx >= ordered.size) break
+                        val provider = ordered[idx]
+                        val call = buildProbeCall(provider, pieceCid)
+                        calls[provider.id] = call
+                        val startedNs = System.nanoTime()
                         try {
-                            val url = "${provider.serviceUrl.trimEnd('/')}/piece/$pieceCid"
-                            val call = probeHttp.newCall(Request.Builder().url(url).head().build())
-                            calls[provider.id] = call
                             call.execute().use { response ->
+                                val rttMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
                                 if (validatePieceResponseHeaders(response, pieceCid) == null) {
+                                    endpointStats.recordHeaderSuccess(provider.serviceUrl, rttMs, response.protocol)
                                     val reachedTarget = synchronized(lock) {
                                         found += provider
                                         found.size >= target
                                     }
                                     if (reachedTarget) enough.complete(Unit)
+                                } else {
+                                    recordNonServingProbeStatus(provider.serviceUrl, response)
                                 }
                             }
+                        } catch (ce: CancellationException) {
+                            throw ce
                         } catch (_: Exception) {
-                            // Unreachable provider: skip.
+                            // Unreachable provider: skip and penalize only if not cancelled by us.
+                            if (!call.isCanceled()) {
+                                endpointStats.recordTransientFailure(provider.serviceUrl)
+                            }
                         } finally {
                             calls.remove(provider.id)
                         }
@@ -352,6 +515,31 @@ internal class FilecoinRegistry(
                 jobs.forEach { it.cancel() }
                 calls.values.forEach { it.cancel() }
             }
+        }
+    }
+
+    private fun orderProviders(providers: List<Provider>): List<Provider> =
+        if (providers.size <= 1) providers else providers.sortedBy { endpointStats.selectionScore(it.serviceUrl) }
+
+    private fun buildProbeCall(provider: Provider, pieceCid: String): Call {
+        val url = "${provider.serviceUrl.trimEnd('/')}/piece/$pieceCid"
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept-Encoding", "identity")
+            .head()
+            .build()
+        return probeHttp.newCall(req)
+    }
+
+    private fun recordNonServingProbeStatus(serviceUrl: String, response: okhttp3.Response) {
+        when {
+            response.code == 429 -> {
+                val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                endpointStats.recordRateLimit(serviceUrl, retryAfterSec?.times(1000L))
+            }
+            response.code >= 500 -> endpointStats.recordTransientFailure(serviceUrl)
+            // Note: 404 Not Found on /piece/{cid} simply means this SP does not store the piece;
+            // never penalize a healthy non-holding SP.
         }
     }
 

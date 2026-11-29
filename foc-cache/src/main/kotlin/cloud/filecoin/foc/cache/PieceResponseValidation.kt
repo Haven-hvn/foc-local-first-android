@@ -20,6 +20,10 @@ internal fun validatePieceResponseHeaders(response: Response, pieceCid: String):
     if (isRejectedPieceContentType(contentType)) {
         return "unexpected Content-Type ($contentType)"
     }
+    val contentEncoding = response.header("Content-Encoding")?.trim()?.lowercase()
+    if (contentEncoding != null && contentEncoding != "identity") {
+        return "unexpected Content-Encoding ($contentEncoding)"
+    }
     val expectedSize = pieceCidV2RawSize(pieceCid)
     if (expectedSize != null) {
         val contentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
@@ -28,6 +32,92 @@ internal fun validatePieceResponseHeaders(response: Response, pieceCid: String):
         }
     }
     return null
+}
+
+/**
+ * Validates HTTP responses for byte-range piece requests (`Range: bytes=start-end`).
+ *
+ * When a non-full sub-range was requested (`expectedStart > 0` or `expectedEndInclusive < expectedTotal - 1`),
+ * a `200 OK` full-body fallback MUST be rejected immediately so byte `0` of the representation
+ * is never written at `expectedStart`.
+ */
+internal fun validatePieceRangeHeaders(
+    response: Response,
+    pieceCid: String,
+    expectedStart: Long,
+    expectedEndInclusive: Long,
+    expectedTotal: Long,
+): String? {
+    require(expectedStart >= 0L && expectedEndInclusive >= expectedStart && expectedTotal > expectedEndInclusive) {
+        "Invalid expected range [$expectedStart..$expectedEndInclusive]/$expectedTotal"
+    }
+    val contentType = response.header("Content-Type")
+    if (isRejectedPieceContentType(contentType)) {
+        return "unexpected Content-Type ($contentType)"
+    }
+    val contentEncoding = response.header("Content-Encoding")?.trim()?.lowercase()
+    if (contentEncoding != null && contentEncoding != "identity") {
+        return "unexpected Content-Encoding ($contentEncoding)"
+    }
+
+    val cidSize = pieceCidV2RawSize(pieceCid)
+    if (cidSize != null && cidSize != expectedTotal) {
+        return "expectedTotal ($expectedTotal) disagrees with PieceCIDv2 size ($cidSize)"
+    }
+
+    val isFullObjectRange = expectedStart == 0L && expectedEndInclusive == expectedTotal - 1L
+    if (response.code == 200) {
+        if (!isFullObjectRange) {
+            return "unexpected 200 OK for sub-range [$expectedStart-$expectedEndInclusive] (expected 206 Partial Content)"
+        }
+        val contentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
+        if (contentLength != null && contentLength >= 0L && contentLength != expectedTotal) {
+            return "Content-Length mismatch (got $contentLength, expected $expectedTotal)"
+        }
+        return null
+    }
+
+    if (response.code != 206) {
+        return "expected 206 Partial Content, got ${response.code}"
+    }
+
+    val contentRange = response.header("Content-Range")?.trim()
+        ?: return "missing Content-Range on 206 response"
+    val parsed = parseContentRangeHeader(contentRange)
+        ?: return "malformed Content-Range ($contentRange)"
+
+    if (parsed.start != expectedStart || parsed.endInclusive != expectedEndInclusive) {
+        return "Content-Range offset mismatch (got ${parsed.start}-${parsed.endInclusive}, expected $expectedStart-$expectedEndInclusive)"
+    }
+    if (parsed.total != null && parsed.total != expectedTotal) {
+        return "Content-Range total mismatch (got ${parsed.total}, expected $expectedTotal)"
+    }
+
+    val expectedRangeLen = expectedEndInclusive - expectedStart + 1L
+    val contentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
+    if (contentLength != null && contentLength >= 0L && contentLength != expectedRangeLen) {
+        return "206 Content-Length mismatch (got $contentLength, expected $expectedRangeLen)"
+    }
+    return null
+}
+
+internal data class ParsedContentRange(
+    val start: Long,
+    val endInclusive: Long,
+    val total: Long?,
+)
+
+private val CONTENT_RANGE_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\*|\d+)$""", RegexOption.IGNORE_CASE)
+
+internal fun parseContentRangeHeader(header: String): ParsedContentRange? {
+    val match = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].toLongOrNull() ?: return null
+    if (end < start) return null
+    val totalRaw = match.groupValues[3]
+    val total = if (totalRaw == "*") null else totalRaw.toLongOrNull() ?: return null
+    if (total != null && end >= total) return null
+    return ParsedContentRange(start = start, endInclusive = end, total = total)
 }
 
 /**
@@ -51,84 +141,12 @@ private val REJECTED_MEDIA_TYPES = setOf(
 
 /**
  * Decodes the exact unpadded payload byte length from a Filecoin PieceCIDv2
- * (`CIDv1`, codec `0x55` raw, multihash `0x1011` `fr32-sha256-trunc254-padbintree`).
+ * (`CIDv1`, codec `0x55` raw, multihash `0x1011` `fr32-sha256-trunc254-padbintree`)
+ * enforcing all FRC-0069 minimal-varint and minimal-height validity rules.
  *
- * Returns `null` for non-PieceCIDv2 strings (e.g. legacy CommP or test fixtures)
- * so callers fail open on size validation when the CID does not carry a size.
+ * Returns `null` for non-PieceCIDv2 strings so callers reading HTTP headers alone
+ * can distinguish size-carrying v2 CIDs from non-v2 identifiers; cryptographic
+ * verification fail-closed policy is enforced separately by [PieceCidVerifier].
  */
-internal fun pieceCidV2RawSize(pieceCid: String): Long? {
-    if (pieceCid.length < 10 || !pieceCid.startsWith('b')) return null
-    val bytes = decodeBase32Lower(pieceCid.substring(1)) ?: return null
-
-    var pos = 0
-    val (version, p1) = readUnsignedVarint(bytes, pos) ?: return null
-    if (version != 1L) return null
-    pos = p1
-
-    val (codec, p2) = readUnsignedVarint(bytes, pos) ?: return null
-    if (codec != RAW_CODEC) return null
-    pos = p2
-
-    val (mhCode, p3) = readUnsignedVarint(bytes, pos) ?: return null
-    if (mhCode != PIECE_V2_MULTIHASH_CODE) return null
-    pos = p3
-
-    val (mhLen, p4) = readUnsignedVarint(bytes, pos) ?: return null
-    pos = p4
-    if (mhLen < 34L || pos + mhLen.toInt() != bytes.size) return null
-
-    val (padding, p5) = readUnsignedVarint(bytes, pos) ?: return null
-    pos = p5
-    if (pos >= bytes.size) return null
-
-    val height = bytes[pos++].toInt() and 0xFF
-    // Remaining bytes must be the 32-byte CommP root digest.
-    if (bytes.size - pos != 32) return null
-    if (height < 2 || height > 56) return null
-
-    val paddedSize = 32L shl height
-    val unpaddedCapacity = (paddedSize / 128L) * 127L
-    val rawSize = unpaddedCapacity - padding
-    return rawSize.takeIf { it >= 0L }
-}
-
-private const val RAW_CODEC = 0x55L
-private const val PIECE_V2_MULTIHASH_CODE = 0x1011L
-
-private fun readUnsignedVarint(data: ByteArray, offset: Int): Pair<Long, Int>? {
-    var value = 0L
-    var shift = 0
-    var pos = offset
-    while (pos < data.size && pos - offset < 10) {
-        val b = data[pos++].toInt() and 0xFF
-        value = value or ((b and 0x7F).toLong() shl shift)
-        if ((b and 0x80) == 0) return value to pos
-        shift += 7
-    }
-    return null
-}
-
-private fun decodeBase32Lower(input: String): ByteArray? {
-    if (input.isEmpty()) return null
-    val out = ByteArray((input.length * 5) / 8)
-    var buffer = 0
-    var bitsLeft = 0
-    var outPos = 0
-    for (ch in input) {
-        val v = when (ch) {
-            in 'a'..'z' -> ch - 'a'
-            in 'A'..'Z' -> ch - 'A'
-            in '2'..'7' -> ch - '2' + 26
-            '=' -> continue
-            else -> return null
-        }
-        buffer = (buffer shl 5) or v
-        bitsLeft += 5
-        if (bitsLeft >= 8) {
-            bitsLeft -= 8
-            if (outPos >= out.size) return null
-            out[outPos++] = ((buffer ushr bitsLeft) and 0xFF).toByte()
-        }
-    }
-    return if (outPos == out.size) out else out.copyOf(outPos)
-}
+internal fun pieceCidV2RawSize(pieceCid: String): Long? =
+    PieceCidVerifier.parsePieceCidV2OrNull(pieceCid)?.rawSize

@@ -79,6 +79,9 @@ data class PieceRef(
         get() {
             if (!cdnEnabled) return null
             val addr = walletAddress?.let { toChecksumAddress(it) } ?: return null
+            FilBeamEndpoints.overrideBaseUrl?.let { base ->
+                return "${base.trimEnd('/')}/$pieceCid"
+            }
             val host = when (chain) {
                 FocChain.MAINNET -> "${addr}.filbeam.io"
                 FocChain.CALIBRATION -> "${addr}.calibration.filbeam.io"
@@ -91,6 +94,21 @@ data class PieceRef(
             "https://trustless-gateway.link",
             "https://ipfs.io",
         )
+    }
+}
+
+/** Test seam for redirecting FilBeam URLs to a local MockWebServer without altering [PieceRef] serialization. */
+internal object FilBeamEndpoints {
+    @Volatile
+    var overrideBaseUrl: String? = null
+        private set
+
+    fun baseUrlForTest(url: String) {
+        overrideBaseUrl = url
+    }
+
+    fun clearForTest() {
+        overrideBaseUrl = null
     }
 }
 

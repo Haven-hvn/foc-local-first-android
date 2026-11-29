@@ -1,14 +1,14 @@
 package cloud.filecoin.foc.cache
 
+import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.content.Context
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -20,27 +20,31 @@ import kotlin.concurrent.withLock
  * tiny SQLite table for metadata (size, mtime, last-access, expiry) — the same
  * information LevelDB records in the nim `RepoStore`.
  *
- * Concurrency: internal mutations (put/remove/eviction) are serialized with a
- * process-wide [ReentrantLock]. Reads (get/hasBlock) are lock-free after the
- * metadata lookup. Suitable for typical mobile access patterns.
- *
  * Layout on disk:
  *   {cacheDir}/pieces/{pieceCid}          — stored bytes (retrieved, or transformed)
  *   {cacheDir}/tmp/                       — in-flight downloads and transforms
  *   {cacheDir}/meta.db                    — sqlite metadata
  */
-internal class LocalStore(
-    context: Context,
+internal class LocalStore internal constructor(
     private val config: Config,
+    private val meta: PieceMetaStore,
 ) {
+    constructor(context: Context, config: Config) : this(
+        config = config,
+        meta = SqlitePieceMetaStore(context, File(config.cacheDir, "meta.db")),
+    )
+
     private val piecesDir: File = File(config.cacheDir, "pieces").apply { mkdirs() }
     private val tmpDir: File = File(config.cacheDir, "tmp").apply {
         mkdirs()
         // Leftovers from a fetch or transform that was interrupted.
         listFiles()?.forEach { it.delete() }
     }
-    private val meta = MetaDb(context, File(config.cacheDir, "meta.db"))
     private val lock = ReentrantLock()
+    private val lastAccessClock = AtomicLong(0L)
+
+    private fun nextAccessTimestamp(wallMs: Long = Instant.now().toEpochMilli()): Long =
+        lastAccessClock.updateAndGet { prev -> if (wallMs > prev) wallMs else prev + 1L }
 
     /** The quota in force: [Config.quotaBytes], or sized once from free space via [Config.autoQuota]. */
     val quotaBytes: Long = config.autoQuota?.let { auto ->
@@ -69,7 +73,7 @@ internal class LocalStore(
             lock.withLock { meta.delete(pieceCid) }
             return null
         }
-        meta.touch(pieceCid, Instant.now().toEpochMilli())
+        meta.touch(pieceCid, nextAccessTimestamp())
         return f
     }
 
@@ -104,7 +108,7 @@ internal class LocalStore(
     fun install(pieceCid: String, source: File): File = lock.withLock {
         val now = Instant.now().toEpochMilli()
         val expiresAt = if (config.blockTtl.isZero) Long.MAX_VALUE
-                       else now + config.blockTtl.toMillis()
+        else now + config.blockTtl.toMillis()
 
         val newSize = source.length()
         if (newSize > quotaBytes) {
@@ -121,13 +125,13 @@ internal class LocalStore(
         if (!source.renameTo(target)) {
             throw RuntimeException("Failed to install piece $pieceCid into cache")
         }
-        meta.upsert(pieceCid, newSize, now, expiresAt)
+        meta.upsert(pieceCid, newSize, nextAccessTimestamp(now), expiresAt)
         target
     }
 
     /** Remove one piece; no-op if absent. */
     fun remove(pieceCid: String): Boolean = lock.withLock {
-        val row = meta.find(pieceCid) ?: return@withLock false
+        meta.find(pieceCid) ?: return@withLock false
         fileFor(pieceCid).delete()
         meta.delete(pieceCid)
         true
@@ -140,7 +144,7 @@ internal class LocalStore(
         quotaUsedBytes = meta.totalBytes(),
     )
 
-    /** Wipe every cached piece; leaves the SQLite schema intact. */
+    /** Wipe every cached piece; leaves the metadata schema intact. */
     fun clear(): Unit = lock.withLock {
         meta.forEachCid { pieceCid -> fileFor(pieceCid).delete() }
         meta.deleteAll()
@@ -165,7 +169,7 @@ internal class LocalStore(
         }
         if (available < needed) {
             throw QuotaExceededException(
-                "Cannot free $needed bytes under quota $quotaBytes; only $available evictable"
+                "Cannot free $needed bytes under quota $quotaBytes; only $available evictable",
             )
         }
         var freed = 0L
@@ -187,97 +191,159 @@ internal class LocalStore(
         val lastAccessMs: Long,
         val expiresAt: Long, // epoch ms, or Long.MAX_VALUE for "never"
     )
+}
 
-    /** Tiny SQLite table. Kept in its own class so it can be swapped for Room later. */
-    private class MetaDb(context: Context, dbFile: File) {
-        private val helper = object : SQLiteOpenHelper(
-            context.applicationContext, dbFile.absolutePath, null, 1
-        ) {
-            override fun onCreate(db: SQLiteDatabase) {
-                db.execSQL(
-                    """
-                    CREATE TABLE pieces (
-                        piece_cid TEXT PRIMARY KEY,
-                        size_bytes INTEGER NOT NULL,
-                        last_access_ms INTEGER NOT NULL,
-                        expires_at_ms INTEGER NOT NULL
-                    )
-                    """.trimIndent()
-                )
-                db.execSQL("CREATE INDEX idx_last_access ON pieces(last_access_ms)")
-            }
-            override fun onUpgrade(db: SQLiteDatabase, oldV: Int, newV: Int) {
-                // v1 only; migrations go here when we bump.
-            }
-        }
+/**
+ * Internal metadata abstraction so [LocalStore] / [NetworkStore] / [FocCache] orchestration
+ * can be exercised on the host JVM without an Android SQLite runtime.
+ */
+internal interface PieceMetaStore {
+    fun find(pieceCid: String): LocalStore.MetaRow?
+    fun upsert(pieceCid: String, size: Long, lastAccess: Long, expiresAt: Long)
+    fun touch(pieceCid: String, lastAccess: Long)
+    fun delete(pieceCid: String)
+    fun deleteAll()
+    fun totalBytes(): Long
+    fun count(): Long
+    fun forEachByLruAscending(visit: (LocalStore.MetaRow) -> Boolean)
+    fun forEachCid(visit: (String) -> Unit)
+}
 
-        fun find(pieceCid: String): MetaRow? =
-            helper.readableDatabase.rawQuery(
-                "SELECT size_bytes, last_access_ms, expires_at_ms FROM pieces WHERE piece_cid = ?",
-                arrayOf(pieceCid),
-            ).use { c ->
-                if (!c.moveToFirst()) null
-                else MetaRow(pieceCid, c.getLong(0), c.getLong(1), c.getLong(2))
-            }
-
-        fun upsert(pieceCid: String, size: Long, lastAccess: Long, expiresAt: Long) {
-            helper.writableDatabase.execSQL(
+/** Production Android SQLite metadata store. */
+internal class SqlitePieceMetaStore(context: Context, dbFile: File) : PieceMetaStore {
+    private val helper = object : SQLiteOpenHelper(
+        context.applicationContext, dbFile.absolutePath, null, 1,
+    ) {
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
                 """
-                INSERT INTO pieces(piece_cid, size_bytes, last_access_ms, expires_at_ms)
-                VALUES(?,?,?,?)
-                ON CONFLICT(piece_cid) DO UPDATE SET
-                    size_bytes = excluded.size_bytes,
-                    last_access_ms = excluded.last_access_ms,
-                    expires_at_ms = excluded.expires_at_ms
+                CREATE TABLE pieces (
+                    piece_cid TEXT PRIMARY KEY,
+                    size_bytes INTEGER NOT NULL,
+                    last_access_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL
+                )
                 """.trimIndent(),
-                arrayOf<Any>(pieceCid as Any, size as Any, lastAccess as Any, expiresAt as Any),
             )
+            db.execSQL("CREATE INDEX idx_last_access ON pieces(last_access_ms)")
         }
 
-        fun touch(pieceCid: String, lastAccess: Long) {
-            helper.writableDatabase.execSQL(
-                "UPDATE pieces SET last_access_ms = ? WHERE piece_cid = ?",
-                arrayOf<Any>(lastAccess as Any, pieceCid as Any),
-            )
+        override fun onUpgrade(db: SQLiteDatabase, oldV: Int, newV: Int) {
+            // v1 only; migrations go here when we bump.
+        }
+    }
+
+    override fun find(pieceCid: String): LocalStore.MetaRow? =
+        helper.readableDatabase.rawQuery(
+            "SELECT size_bytes, last_access_ms, expires_at_ms FROM pieces WHERE piece_cid = ?",
+            arrayOf(pieceCid),
+        ).use { c ->
+            if (!c.moveToFirst()) null
+            else LocalStore.MetaRow(pieceCid, c.getLong(0), c.getLong(1), c.getLong(2))
         }
 
-        fun delete(pieceCid: String) {
-            helper.writableDatabase.execSQL(
-                "DELETE FROM pieces WHERE piece_cid = ?", arrayOf(pieceCid),
-            )
-        }
+    override fun upsert(pieceCid: String, size: Long, lastAccess: Long, expiresAt: Long) {
+        helper.writableDatabase.execSQL(
+            """
+            INSERT INTO pieces(piece_cid, size_bytes, last_access_ms, expires_at_ms)
+            VALUES(?,?,?,?)
+            ON CONFLICT(piece_cid) DO UPDATE SET
+                size_bytes = excluded.size_bytes,
+                last_access_ms = excluded.last_access_ms,
+                expires_at_ms = excluded.expires_at_ms
+            """.trimIndent(),
+            arrayOf<Any>(pieceCid as Any, size as Any, lastAccess as Any, expiresAt as Any),
+        )
+    }
 
-        fun deleteAll() {
-            helper.writableDatabase.execSQL("DELETE FROM pieces")
-        }
+    override fun touch(pieceCid: String, lastAccess: Long) {
+        helper.writableDatabase.execSQL(
+            "UPDATE pieces SET last_access_ms = ? WHERE piece_cid = ?",
+            arrayOf<Any>(lastAccess as Any, pieceCid as Any),
+        )
+    }
 
-        fun totalBytes(): Long =
-            helper.readableDatabase.rawQuery("SELECT COALESCE(SUM(size_bytes),0) FROM pieces", null)
-                .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+    override fun delete(pieceCid: String) {
+        helper.writableDatabase.execSQL(
+            "DELETE FROM pieces WHERE piece_cid = ?", arrayOf(pieceCid),
+        )
+    }
 
-        fun count(): Long =
-            helper.readableDatabase.rawQuery("SELECT COUNT(*) FROM pieces", null)
-                .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+    override fun deleteAll() {
+        helper.writableDatabase.execSQL("DELETE FROM pieces")
+    }
 
-        /** Iterate from least-recently-used to most; visitor returns false to stop. */
-        fun forEachByLruAscending(visit: (MetaRow) -> Boolean) {
-            helper.readableDatabase.rawQuery(
-                "SELECT piece_cid, size_bytes, last_access_ms, expires_at_ms FROM pieces " +
-                        "ORDER BY last_access_ms ASC",
-                null,
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val row = MetaRow(c.getString(0), c.getLong(1), c.getLong(2), c.getLong(3))
-                    if (!visit(row)) return
-                }
+    override fun totalBytes(): Long =
+        helper.readableDatabase.rawQuery("SELECT COALESCE(SUM(size_bytes),0) FROM pieces", null)
+            .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+
+    override fun count(): Long =
+        helper.readableDatabase.rawQuery("SELECT COUNT(*) FROM pieces", null)
+            .use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+
+    override fun forEachByLruAscending(visit: (LocalStore.MetaRow) -> Boolean) {
+        helper.readableDatabase.rawQuery(
+            "SELECT piece_cid, size_bytes, last_access_ms, expires_at_ms FROM pieces " +
+                    "ORDER BY last_access_ms ASC",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val row = LocalStore.MetaRow(c.getString(0), c.getLong(1), c.getLong(2), c.getLong(3))
+                if (!visit(row)) return
             }
         }
+    }
 
-        fun forEachCid(visit: (String) -> Unit) {
-            helper.readableDatabase.rawQuery("SELECT piece_cid FROM pieces", null).use { c ->
-                while (c.moveToNext()) visit(c.getString(0))
-            }
+    override fun forEachCid(visit: (String) -> Unit) {
+        helper.readableDatabase.rawQuery("SELECT piece_cid FROM pieces", null).use { c ->
+            while (c.moveToNext()) visit(c.getString(0))
         }
+    }
+}
+
+/**
+ * Thread-safe in-memory [PieceMetaStore] used only by JVM orchestration tests.
+ * Exercises LRU/TTL/quota/install semantics without claiming Android SQLite driver coverage.
+ */
+internal class InMemoryPieceMetaStore : PieceMetaStore {
+    private val rows = LinkedHashMap<String, LocalStore.MetaRow>()
+    private val lock = ReentrantLock()
+    private var accessSequence = 0L
+
+    override fun find(pieceCid: String): LocalStore.MetaRow? = lock.withLock { rows[pieceCid] }
+
+    override fun upsert(pieceCid: String, size: Long, lastAccess: Long, expiresAt: Long) = lock.withLock {
+        accessSequence = maxOf(lastAccess, accessSequence + 1L)
+        rows[pieceCid] = LocalStore.MetaRow(pieceCid, size, accessSequence, expiresAt)
+    }
+
+    override fun touch(pieceCid: String, lastAccess: Long) = lock.withLock {
+        val existing = rows[pieceCid] ?: return@withLock
+        accessSequence = maxOf(lastAccess, existing.lastAccessMs + 1L, accessSequence + 1L)
+        rows[pieceCid] = existing.copy(lastAccessMs = accessSequence)
+    }
+
+    override fun delete(pieceCid: String) = lock.withLock {
+        rows.remove(pieceCid)
+        Unit
+    }
+
+    override fun deleteAll() = lock.withLock { rows.clear() }
+
+    override fun totalBytes(): Long = lock.withLock { rows.values.sumOf { it.sizeBytes } }
+
+    override fun count(): Long = lock.withLock { rows.size.toLong() }
+
+    override fun forEachByLruAscending(visit: (LocalStore.MetaRow) -> Boolean) {
+        val snapshot = lock.withLock { rows.values.sortedBy { it.lastAccessMs } }
+        for (row in snapshot) {
+            if (!visit(row)) return
+        }
+    }
+
+    override fun forEachCid(visit: (String) -> Unit) {
+        val snapshot = lock.withLock { rows.keys.toList() }
+        for (cid in snapshot) visit(cid)
     }
 }
 
