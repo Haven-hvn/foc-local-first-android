@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1
+
+- **Per-ref PieceCIDv2 verification (`PieceVerificationMode`).** New `Config.verificationMode`
+  controls commitment verification per ref: `STRICT` (default; every `pieceCid` must be a
+  valid PieceCIDv2 and fails closed otherwise, exactly as `verifyPieceCid = true` behaved),
+  `WHEN_PIECE_CID_V2` (verify refs that parse as PieceCIDv2; retrieve IPFS-only, CommPv1,
+  and other non-v2 refs without commitment verification), and `OFF` (never verify).
+  HTTP status, range, length, and representation checks apply in every mode. This lets
+  mixed catalogs (PieceCIDv2 pieces alongside IPFS-only content) keep cryptographic
+  verification where a commitment exists instead of disabling it globally. The legacy
+  `verifyPieceCid` boolean still works and derives the default mode; an explicit
+  `verificationMode` takes precedence.
+
 ## 0.5.0
 
 - **Adaptive multi-provider retrieval via HTTP Range requests.** New `ExtentCoordinator`
