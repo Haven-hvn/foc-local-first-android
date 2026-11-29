@@ -115,7 +115,9 @@ class ConnectivityMonitorTest {
             negativePieceResolutionTtl = Duration.ofMinutes(5), // Long negative TTL to prove instant eviction!
             registryCacheTtl = Duration.ofDays(7),
         )
-        val remote = RemoteStore(config)
+        var nowMs = 10_000L
+        val stats = EndpointStats(clockMs = { nowMs })
+        val remote = RemoteStore(config, endpointStats = stats)
         val cache = FocCache.forJvmTest(config, retriever = remote)
         try {
             val ref = PieceRef(
