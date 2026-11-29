@@ -76,11 +76,11 @@ internal class ExtentCoordinator(
     ): MultiSourceSummary = withContext(Dispatchers.IO) {
         require(totalBytes > 0L) { "ExtentCoordinator requires totalBytes > 0 (got $totalBytes)" }
 
-        val shouldVerify = config.verifyPieceCid && parsedCid != null
+        val shouldVerify = config.shouldVerify(parsedCid)
         val map = LogicalBlockMap(
             totalBytes = totalBytes,
             logicalBlockShift = config.logicalBlockShift,
-            pieceTreeHeight = if (shouldVerify) parsedCid.treeHeight else null,
+            pieceTreeHeight = if (shouldVerify) parsedCid!!.treeHeight else null,
             computeSubtreeHashes = shouldVerify,
         )
 
@@ -384,8 +384,8 @@ internal class ExtentCoordinator(
             }
 
             if (shouldVerify) {
-                val actualRoot = map.reconstructPieceRoot(parsedCid.treeHeight)
-                if (!actualRoot.contentEquals(parsedCid.expectedRoot)) {
+                val actualRoot = map.reconstructPieceRoot(parsedCid!!.treeHeight)
+                if (!actualRoot.contentEquals(parsedCid!!.expectedRoot)) {
                     val contributors = map.distinctContributors()
                     target.delete()
                     throw MultiSourceIntegrityFailure(

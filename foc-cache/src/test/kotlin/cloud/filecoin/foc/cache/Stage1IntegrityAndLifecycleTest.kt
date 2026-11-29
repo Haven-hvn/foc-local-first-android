@@ -65,6 +65,7 @@ class Stage1IntegrityAndLifecycleTest {
 
     private fun makeCache(
         verifyPieceCid: Boolean = true,
+        verificationMode: PieceVerificationMode? = null,
         cdnPolicy: CdnPolicy = CdnPolicy.FALLBACK_ONLY,
         maxGlobalStreams: Int = 8,
         reservedForegroundStreams: Int = 2,
@@ -80,6 +81,8 @@ class Stage1IntegrityAndLifecycleTest {
             enableProviderLookup = false,
             enableChainProviderResolution = false,
             verifyPieceCid = verifyPieceCid,
+            verificationMode = verificationMode
+                ?: if (verifyPieceCid) PieceVerificationMode.STRICT else PieceVerificationMode.OFF,
             cdnPolicy = cdnPolicy,
             maxGlobalStreams = maxGlobalStreams,
             reservedForegroundStreams = reservedForegroundStreams,
@@ -253,6 +256,47 @@ class Stage1IntegrityAndLifecycleTest {
             assertArrayEquals(payload, got)
             assertEquals(1, spA.requestCount)
             assertEquals(1, spB.requestCount)
+        } finally {
+            cache.close()
+        }
+    }
+
+    @Test
+    fun `WHEN_PIECE_CID_V2 retrieves non-v2 refs without commitment verification`() = runBlocking {
+        val payload = "clear ipfs-only fixture".toByteArray()
+        spA.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+
+        val cache = makeCache(verificationMode = PieceVerificationMode.WHEN_PIECE_CID_V2)
+        try {
+            val ref = PieceRef(
+                pieceCid = "bafkreieqpwefkiabpuxof7tiwelfbefwqwc4zxyxw7lc4z75bmvsbzm7me",
+                size = payload.size.toLong(),
+                providerServiceUrls = listOf(spUrl(spA)),
+                ipfsIndexed = true,
+                unixFsRoot = "bafkreieqpwefkiabpuxof7tiwelfbefwqwc4zxyxw7lc4z75bmvsbzm7me",
+            )
+            assertArrayEquals(payload, cache.get(ref))
+            assertEquals(1, spA.requestCount)
+        } finally {
+            cache.close()
+        }
+    }
+
+    @Test
+    fun `WHEN_PIECE_CID_V2 still verifies PieceCIDv2 refs and rejects corrupt bytes`() = runBlocking {
+        val payload = ByteArray(600) { (it + 5).toByte() }
+        val cid = PieceCidVerifier.computePieceCidV2(payload)
+        val corrupted = payload.copyOf().also { it[10] = (it[10].toInt() xor 0xFF).toByte() }
+        spA.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(corrupted)))
+
+        val cache = makeCache(verificationMode = PieceVerificationMode.WHEN_PIECE_CID_V2)
+        try {
+            val ref = PieceRef(pieceCid = cid, size = payload.size.toLong(), providerServiceUrls = listOf(spUrl(spA)))
+            assertThrows(PieceIntegrityMismatchException::class.java) {
+                runBlocking { cache.get(ref) }
+            }
+            assertFalse(cache.exists(cid))
+            assertNoTempArtifacts()
         } finally {
             cache.close()
         }

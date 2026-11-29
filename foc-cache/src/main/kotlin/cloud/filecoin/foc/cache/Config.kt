@@ -31,6 +31,22 @@ enum class CdnPolicy {
     BULK_ALLOWED,
 }
 
+/** Controls when retrieved bytes must pass PieceCIDv2 commitment verification. */
+enum class PieceVerificationMode {
+    /** Every [PieceRef.pieceCid] must be a valid PieceCIDv2; anything else fails closed before retrieval. */
+    STRICT,
+
+    /**
+     * Verify refs whose [PieceRef.pieceCid] parses as PieceCIDv2, and retrieve other
+     * refs (IPFS roots, CommPv1, synthetic locators) without commitment verification.
+     * HTTP status, range, length, and representation checks still apply to every ref.
+     */
+    WHEN_PIECE_CID_V2,
+
+    /** Never verify commitments. HTTP/range/length checks still apply. */
+    OFF,
+}
+
 /**
  * Configuration for [FocCache]. Field names deliberately mirror
  * `logos-storage-nim/storage/conf.nim` (`storage-quota`, `block-ttl`, `data-dir`)
@@ -55,13 +71,20 @@ data class Config(
     val pieceResolutionTtl: Duration = Duration.ofMinutes(5),
     val negativePieceResolutionTtl: Duration = Duration.ofSeconds(30),
     /**
-     * When true (default), retrieved bytes MUST pass cryptographic verification against
-     * [PieceRef.pieceCid] before any [PieceTransform] or [LocalStore] installation.
-     * Malformed or unsupported CIDs fail closed immediately before network retrieval.
-     * Setting false disables commitment verification only (never HTTP status, range,
-     * length, or representation checks).
+     * Legacy switch, kept for source compatibility: `true` maps to
+     * [PieceVerificationMode.STRICT], `false` to [PieceVerificationMode.OFF].
+     * Prefer setting [verificationMode] directly; when both are set,
+     * [verificationMode] wins.
      */
     val verifyPieceCid: Boolean = true,
+    /**
+     * Per-ref verification policy. Defaults from [verifyPieceCid] so existing
+     * constructions keep their exact behaviour; set it explicitly (e.g.
+     * [PieceVerificationMode.WHEN_PIECE_CID_V2]) for catalogs that mix
+     * PieceCIDv2 pieces with IPFS-only refs.
+     */
+    val verificationMode: PieceVerificationMode =
+        if (verifyPieceCid) PieceVerificationMode.STRICT else PieceVerificationMode.OFF,
     /** Explicit opt-in to allow metered FilBeam CDN in bulk multi-source transfers. */
     val includeCdnInMultiSource: Boolean = false,
     /** Scheduling policy for metered FilBeam CDN when [PieceRef.cdnEnabled] is true. */
@@ -140,6 +163,18 @@ data class Config(
         } else {
             cdnPolicy
         }
+
+    /** Parse [ref]'s CID under [verificationMode]; throws only in STRICT mode. */
+    internal fun parsedCidFor(ref: PieceRef): ParsedPieceCidV2? =
+        if (verificationMode == PieceVerificationMode.STRICT) {
+            PieceCidVerifier.parsePieceCidV2(ref.pieceCid)
+        } else {
+            PieceCidVerifier.parsePieceCidV2OrNull(ref.pieceCid)
+        }
+
+    /** True when [parsedCid] must be commitment-verified under [verificationMode]. */
+    internal fun shouldVerify(parsedCid: ParsedPieceCidV2?): Boolean =
+        verificationMode != PieceVerificationMode.OFF && parsedCid != null
 }
 
 /** Summary of the on-disk cache state; analog of the Logos storage module's `space()` result. */

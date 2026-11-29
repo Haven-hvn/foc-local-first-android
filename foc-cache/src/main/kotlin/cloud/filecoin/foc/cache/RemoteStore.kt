@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * ### Integrity Verification
  *
- * When [Config.verifyPieceCid] is enabled (default), [PieceRef.pieceCid] is validated
+ * When [Config.verificationMode] requires it (default STRICT), [PieceRef.pieceCid] is validated
  * up-front before any network request, and every retrieval path—multi-source SP striping,
  * single-stream SP, IPFS gateway, or FilBeam CDN fallback—is cryptographically verified
  * against its FRC-0069 `fr32-sha256-trunc254-padbintree` Merkle root before succeeding.
@@ -173,11 +173,7 @@ internal class RemoteStore(
         target: File,
         control: TransferControl,
     ): Unit = withContext(Dispatchers.IO) {
-        val parsedCid = if (config.verifyPieceCid) {
-            PieceCidVerifier.parsePieceCidV2(ref.pieceCid)
-        } else {
-            PieceCidVerifier.parsePieceCidV2OrNull(ref.pieceCid)
-        }
+        val parsedCid = config.parsedCidFor(ref)
 
         scheduler.withPermit(control) {
             val policy = config.effectiveCdnPolicy
@@ -477,7 +473,7 @@ internal class RemoteStore(
                         val body = resp.body ?: throw IOException("Empty response body")
                         body.byteStream().use { input ->
                             target.outputStream().use { fileOut ->
-                                if (config.verifyPieceCid && parsedCid != null) {
+                                if (config.shouldVerify(parsedCid)) {
                                     val verifying = VerifyingOutputStream(fileOut)
                                     hasher = verifying.hasher
                                     input.copyTo(verifying, BODY_BUFFER)
@@ -493,8 +489,8 @@ internal class RemoteStore(
                     if (expectedSize != null && written != expectedSize) {
                         throw IOException("Body length mismatch (got $written, expected $expectedSize)")
                     }
-                    if (config.verifyPieceCid && parsedCid != null) {
-                        PieceCidVerifier.verifyHasherResult(parsedCid, hasher!!)
+                    if (config.shouldVerify(parsedCid)) {
+                        PieceCidVerifier.verifyHasherResult(parsedCid!!, hasher!!)
                         control.verifiedByRetriever = true
                     }
                     val bodyMs = ((System.nanoTime() - bodyStartNs) / 1_000_000L).coerceAtLeast(1L)

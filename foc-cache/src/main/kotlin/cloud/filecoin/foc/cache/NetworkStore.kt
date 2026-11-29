@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Local-first orchestrator. Direct analog of
  * `logos-storage-nim/storage/stores/networkstore.nim::NetworkStore.getBlock`:
  *
- *   1. Validate the requested [PieceRef.pieceCid] when [Config.verifyPieceCid] is enabled.
+ *   1. Validate the requested [PieceRef.pieceCid] per [Config.verificationMode].
  *   2. Ask the local store first.
  *   3. On miss, coordinate a single cache-owned [InflightTransfer] per `pieceCid` that:
  *        - runs in a cache-owned scope (never the first caller's scope),
@@ -70,12 +70,8 @@ internal class NetworkStore(
     ): Materialized {
         ensureOpen()
 
-        // Fail closed BEFORE checking or touching the network when commitment verification is active.
-        val parsedCid = if (config.verifyPieceCid) {
-            PieceCidVerifier.parsePieceCidV2(ref.pieceCid)
-        } else {
-            PieceCidVerifier.parsePieceCidV2OrNull(ref.pieceCid)
-        }
+        // STRICT fails closed BEFORE touching the network; other modes parse leniently.
+        val parsedCid = config.parsedCidFor(ref)
 
         local.file(ref.pieceCid)?.let { return Materialized(it, cached = true) }
 
@@ -267,12 +263,9 @@ internal class NetworkStore(
             try {
                 remote.fetchTo(ref, raw, control)
 
-                // Stage 1 Installation Gate: verify commitment over raw bytes BEFORE any transform or install.
-                if (config.verifyPieceCid) {
-                    val expected = parsedCid ?: PieceCidVerifier.parsePieceCidV2(ref.pieceCid)
-                    if (!control.verifiedByRetriever) {
-                        PieceCidVerifier.verifyFile(expected, raw)
-                    }
+                // Installation Gate: verify commitment over raw bytes BEFORE any transform or install.
+                if (config.shouldVerify(parsedCid) && !control.verifiedByRetriever) {
+                    PieceCidVerifier.verifyFile(parsedCid!!, raw)
                 }
 
                 val stored = if (transform == null) {
