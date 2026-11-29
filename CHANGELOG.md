@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0
+
+- **Adaptive multi-provider retrieval via HTTP Range requests.** New `ExtentCoordinator`
+  and `LogicalBlockMap` stripe a piece across many storage providers with adaptive
+  contiguous Range extents, pace-based suffix splitting, marginal-goodput scaling,
+  selective stall/endgame hedging, and bounded solo corruption recovery. Backed by
+  zero-barrier streaming provider discovery (`FilecoinRegistry.discoverProviders`), a
+  global `TransferScheduler` with foreground stream reservation, and an `EndpointStats`
+  origin profiler.
+- **Fail-closed PieceCIDv2 verification.** FRC-0069 streaming verifier with aligned
+  Fr32 subtree hashing and strict 206 Range/identity response validation, so striped
+  extents from untrusted providers are verified before use.
+- **Cache-owned inflight transfers.** Per-CID mutex serialization is replaced by an
+  `InflightTransfer` lifecycle with priority promotion, consumer cancellation
+  isolation, and ref-counted uncached cleanup.
+- **Automatic connectivity monitoring.** When `Config.autoMonitorConnectivity` is
+  enabled (default), the library registers a `ConnectivityManager` network callback,
+  evicts stale OkHttp idle sockets, and clears negative registry cache entries on
+  Wi-Fi/Cellular handoffs, offline-to-online recovery, and VPN transport switches.
+- **Live Calibration benchmark.** Opt-in `LiveCalibrationBenchmarkTest`
+  (`FOC_LIVE_BENCH=1`) covering solo-SP baselines and 2–13-SP multi-source striping;
+  verified 24 MiB PieceCIDv2 results across 13 PDP providers are recorded in
+  `benchmarks/calibration-multi-provider-benchmark.json`.
+
 ## 0.4.6
 
 - **Reject non-piece HTTP 200 responses in HEAD probes and GET fetches.** Misconfigured
