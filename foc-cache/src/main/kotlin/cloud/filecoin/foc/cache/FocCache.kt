@@ -27,6 +27,8 @@ class FocCache private constructor(
     private val remote: Retriever,
 ) : Closeable {
 
+    private var connectivityMonitor: AutoCloseable? = null
+
     constructor(
         context: Context,
         config: Config,
@@ -35,7 +37,13 @@ class FocCache private constructor(
         config = config,
         local = LocalStore(context, config),
         remote = retriever ?: RemoteStore(config),
-    )
+    ) {
+        if (config.autoMonitorConnectivity) {
+            connectivityMonitor = AndroidConnectivityMonitor.register(context) {
+                onNetworkChanged()
+            }
+        }
+    }
 
     private val net = NetworkStore(local, remote, config)
     private val chunkSize: Int = config.chunkSize
@@ -132,17 +140,22 @@ class FocCache private constructor(
     /** Quota / usage summary. */
     fun space(): SpaceInfo = net.space()
 
-    /** Cancel all active cache-owned transfers. */
+    /** Unregister automatic connectivity monitoring (if active) and cancel cache-owned transfers. */
     override fun close() {
+        runCatching { connectivityMonitor?.close() }
         net.close()
     }
 
     /**
-     * Notify the cache that network connectivity changed (e.g. Wi-Fi <-> Cellular) so transient
-     * per-endpoint RTT and bandwidth estimates reset toward neutral priors.
+     * Notify the cache that network connectivity changed (e.g. Wi-Fi <-> Cellular).
+     *
+     * Invoked automatically via [android.net.ConnectivityManager] when [Config.autoMonitorConnectivity]
+     * is enabled (default). Resets transient per-endpoint RTT, goodput, and timeout backoffs
+     * (preserving solo-corruption probation), evicts stale idle HTTP sockets, and clears
+     * negative empty provider-resolution cache entries.
      */
     fun onNetworkChanged() {
-        (remote as? RemoteStore)?.endpointStats?.onNetworkChanged()
+        (remote as? RemoteStore)?.onNetworkChanged()
     }
 
     internal companion object {

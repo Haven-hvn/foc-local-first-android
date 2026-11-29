@@ -115,6 +115,17 @@ internal class FilecoinRegistry(
     suspend fun allProviders(chain: FocChain): List<Provider> = providersFor(chain)
 
     /**
+     * Drop cached negative (empty) registry/piece results and idle keep-alive sockets after a
+     * device connectivity change so offline-cached failures do not linger once back online.
+     */
+    internal fun onNetworkChanged() {
+        cache.entries.removeIf { it.value.providers.isEmpty() }
+        pieceCache.entries.removeIf { it.value.providers.isEmpty() }
+        runCatching { http.connectionPool.evictAll() }
+        runCatching { probeHttp.connectionPool.evictAll() }
+    }
+
+    /**
      * Zero-barrier streaming discovery: emits each [Provider] on [chain] immediately as its
      * `HEAD /piece/{pieceCid}` probe succeeds (`t = 1 RTT`), without waiting for a second
      * responder or [Config.probeTimeout].
@@ -337,15 +348,19 @@ internal class FilecoinRegistry(
     private suspend fun providersFor(chain: FocChain): List<Provider> {
         val cached = cache[chain]
         val now = System.currentTimeMillis()
-        if (cached != null && now - cached.fetchedAtMillis < config.registryCacheTtl.toMillis()) {
-            return cached.providers
+        if (cached != null) {
+            val ttl = if (cached.providers.isEmpty()) config.negativePieceResolutionTtl else config.registryCacheTtl
+            if (now - cached.fetchedAtMillis < ttl.toMillis()) {
+                return cached.providers
+            }
         }
         val network = FilecoinNetworks.resolve(chain) ?: return emptyList()
         val lock = registryLocks.computeIfAbsent(chain) { Mutex() }
         return lock.withLock {
             // Another caller may have filled the cache while we waited for the lock.
             cache[chain]?.let { current ->
-                if (System.currentTimeMillis() - current.fetchedAtMillis < config.registryCacheTtl.toMillis()) {
+                val ttl = if (current.providers.isEmpty()) config.negativePieceResolutionTtl else config.registryCacheTtl
+                if (System.currentTimeMillis() - current.fetchedAtMillis < ttl.toMillis()) {
                     return@withLock current.providers
                 }
             }

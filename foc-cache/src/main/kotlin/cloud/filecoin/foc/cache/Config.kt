@@ -93,6 +93,13 @@ data class Config(
     val stallTimeout: Duration = Duration.ofSeconds(3),
     /** Maximum fraction of piece size (floor: 1 logical block) budgeted for duplicate hedge bytes. */
     val maxDuplicateByteFraction: Double = 0.05,
+    /**
+     * Automatically register a [android.net.ConnectivityManager.NetworkCallback] when
+     * constructed with an Android [android.content.Context] so [FocCache.onNetworkChanged]
+     * runs automatically on Wi-Fi <-> Cellular handoffs, VPN transport switches, and
+     * offline -> online recovery (unregistered in [FocCache.close]).
+     */
+    val autoMonitorConnectivity: Boolean = true,
 ) {
     init {
         require(quotaBytes > 0) { "quotaBytes must be > 0" }

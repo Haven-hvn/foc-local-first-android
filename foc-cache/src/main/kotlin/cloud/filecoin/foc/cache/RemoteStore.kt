@@ -70,9 +70,10 @@ internal class RemoteStore(
         .callTimeout(config.routingTimeout.toMillis(), TimeUnit.MILLISECONDS)
         .build()
 
-    internal val registry: FilecoinRegistry by lazy {
+    private val registryDelegate = lazy {
         FilecoinRegistry(config, endpointStats = endpointStats)
     }
+    internal val registry: FilecoinRegistry by registryDelegate
 
     private val extentCoordinator: ExtentCoordinator by lazy {
         ExtentCoordinator(
@@ -85,6 +86,15 @@ internal class RemoteStore(
 
     @Volatile
     internal var lastMultiSourceSummary: MultiSourceSummary? = null
+
+    internal fun onNetworkChanged() {
+        endpointStats.onNetworkChanged()
+        runCatching { http.connectionPool.evictAll() }
+        runCatching { probeHttp.connectionPool.evictAll() }
+        if (registryDelegate.isInitialized()) {
+            registry.onNetworkChanged()
+        }
+    }
 
     internal suspend fun warmup(chains: List<FocChain>) {
         if (!config.enableChainProviderResolution) return
