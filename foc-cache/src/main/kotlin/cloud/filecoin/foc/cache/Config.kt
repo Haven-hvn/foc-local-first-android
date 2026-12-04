@@ -92,7 +92,7 @@ data class Config(
     /** Delay before adding FilBeam on foreground reads under [CdnPolicy.LATENCY_ASSIST]. */
     val cdnLatencyAssistDelay: Duration = Duration.ofMillis(500),
     /** Maximum concurrent active transfer streams across all pieces in this [FocCache]. */
-    val maxGlobalStreams: Int = 8,
+    val maxGlobalStreams: Int = 12,
     /** Stream permits reserved exclusively for [TransferPriority.FOREGROUND] requests. */
     val reservedForegroundStreams: Int = 2,
     /** Enable adaptive multi-provider HTTP `Range` striping for pieces `>= minStripeBytes`. */
@@ -105,15 +105,15 @@ data class Config(
      */
     val logicalBlockShift: Int = 13,
     /** Initial target active streams per piece before marginal-goodput scaling expands further. */
-    val initialActiveStreams: Int = 2,
+    val initialActiveStreams: Int = 4,
     /** Upper bound on concurrent streams used by the adaptive controller for a single piece. */
-    val maxStreamsPerPiece: Int = 6,
+    val maxStreamsPerPiece: Int = 12,
     /** Maximum concurrent streams opened against any single provider origin for one piece. */
     val maxStreamsPerProvider: Int = 3,
     /** Minimum predicted completion-time improvement required before splitting an active extent. */
     val splitBenefitMargin: Duration = Duration.ofMillis(100),
     /** No-progress duration before a stream is considered stalled when healthy alternates exist. */
-    val stallTimeout: Duration = Duration.ofSeconds(3),
+    val stallTimeout: Duration = Duration.ofSeconds(2),
     /** Maximum fraction of piece size (floor: 1 logical block) budgeted for duplicate hedge bytes. */
     val maxDuplicateByteFraction: Double = 0.05,
     /**

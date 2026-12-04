@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- **Streaming defaults tuned from live calibration-network benchmarks (24 MiB piece,
+  12 serving SPs).** `initialActiveStreams` 2 → 4, `maxStreamsPerPiece` 6 → 12,
+  `maxGlobalStreams` 8 → 12, `stallTimeout` 3s → 2s. Measured effect vs the old
+  defaults: ~2048ms → ~1366ms elapsed, 11.7 → 17.6 MB/s goodput, 3 → 7 contributing
+  providers on large pieces. Small pieces (<1 MiB) are unaffected.
+
 ## 0.5.1
 
 - **Per-ref PieceCIDv2 verification (`PieceVerificationMode`).** New `Config.verificationMode`
