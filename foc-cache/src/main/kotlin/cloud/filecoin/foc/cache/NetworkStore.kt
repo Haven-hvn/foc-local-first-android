@@ -180,8 +180,11 @@ internal class NetworkStore(
         config.parsedCidFor(ref)
 
         local.file(ref.pieceCid)?.let { hit ->
-            val control = TransferControl(priority)
-            control.updateContiguousPrefix(hit.length())
+            val len = hit.length()
+            val control = TransferControl(priority).apply {
+                updateKnownTotalBytes(len)
+                updateContiguousPrefix(len)
+            }
             return LiveTransfer(
                 file = CompletableDeferred(hit),
                 control = control,
@@ -193,8 +196,11 @@ internal class NetworkStore(
         while (true) {
             ensureOpen()
             local.file(ref.pieceCid)?.let { hit ->
-                val control = TransferControl(priority)
-                control.updateContiguousPrefix(hit.length())
+                val len = hit.length()
+                val control = TransferControl(priority).apply {
+                    updateKnownTotalBytes(len)
+                    updateContiguousPrefix(len)
+                }
                 return LiveTransfer(
                     file = CompletableDeferred(hit),
                     control = control,
@@ -216,8 +222,10 @@ internal class NetworkStore(
                 val job = scope.launch {
                     try {
                         val m = handle.awaitAndCleanup()
+                        val len = m.file.length()
                         fileD.complete(m.file)
-                        ctrl.updateContiguousPrefix(m.file.length())
+                        ctrl.updateKnownTotalBytes(len)
+                        ctrl.updateContiguousPrefix(len)
                         doneD.complete(m)
                     } catch (t: Throwable) {
                         fileD.completeExceptionally(t)
@@ -263,6 +271,10 @@ internal class NetworkStore(
         val initialHandle: ConsumerHandle
 
         init {
+            val known = parsedCid?.rawSize ?: ref.size.takeIf { it > 0L }
+            if (known != null) {
+                control.updateKnownTotalBytes(known)
+            }
             val firstSlot = ConsumerSlot(id = 0L, priority = initialPriority)
             consumers[0L] = firstSlot
             initialHandle = ConsumerHandle(this, firstSlot)
@@ -382,6 +394,10 @@ internal class NetworkStore(
         private suspend fun runTransfer() {
             // Double-check local store once inside execution in case a prior transfer just finished.
             local.file(ref.pieceCid)?.let { hit ->
+                val len = hit.length()
+                control.updateKnownTotalBytes(len)
+                control.updateContiguousPrefix(len)
+                rawFileReady.complete(hit)
                 completeSuccess(hit, cached = true)
                 return
             }
@@ -392,6 +408,11 @@ internal class NetworkStore(
             var handedOff: File? = null
             try {
                 remote.fetchTo(ref, raw, control)
+                val finalLen = raw.length()
+                if (finalLen > 0L) {
+                    control.updateKnownTotalBytes(finalLen)
+                    control.updateContiguousPrefix(finalLen)
+                }
 
                 // Installation Gate: verify commitment over raw bytes BEFORE any transform or install.
                 if (config.shouldVerify(parsedCid) && !control.verifiedByRetriever) {

@@ -144,23 +144,51 @@ internal class LogicalBlockMap(
         return false
     }
 
+    fun byteToBlock(byteOffset: Long): Int {
+        require(byteOffset in 0 until totalBytes) { "byteOffset $byteOffset out of 0 until $totalBytes" }
+        return (byteOffset / blockSize.toLong()).toInt()
+    }
+
+    /** True iff every block overlapping `[byteOffset, byteOffset + length)` is in `Committed` state. */
+    fun isByteRangeCommitted(byteOffset: Long, length: Int): Boolean {
+        if (length == 0) return byteOffset in 0..totalBytes
+        if (byteOffset < 0L || length < 0 || byteOffset + length.toLong() > totalBytes) return false
+        val first = byteToBlock(byteOffset)
+        val last = byteToBlock(byteOffset + length.toLong() - 1L)
+        for (b in first..last) {
+            if (!isCommitted(b)) return false
+        }
+        return true
+    }
+
     /**
      * Atomically claims the first contiguous `Unclaimed` block run of up to [maxBlocks] blocks
-     * for [workerId], returning `[startBlock, endBlockExclusive)` as an `IntRange` (`start..endInclusive`),
-     * or `null` if no `Unclaimed` blocks exist.
+     * starting from [startFromBlock] (wrapping around `[0, startFromBlock)` if [wrapAround] is true)
+     * for [workerId], returning `[startBlock, endBlockExclusive)` as an `IntRange`, or `null` if none.
      */
     fun claimUnclaimedRun(
         workerId: Int,
         providerUrl: String,
         maxBlocks: Int = blockCount,
         nowMs: Long = System.currentTimeMillis(),
+        startFromBlock: Int = 0,
+        wrapAround: Boolean = true,
     ): IntRange? = synchronized(claimLock) {
         val cap = maxBlocks.coerceAtLeast(1)
+        val origin = startFromBlock.coerceIn(0, (blockCount - 1).coerceAtLeast(0))
         var start = -1
-        for (i in 0 until blockCount) {
+        for (i in origin until blockCount) {
             if (states.get(i) === BlockState.Unclaimed) {
                 start = i
                 break
+            }
+        }
+        if (start < 0 && wrapAround) {
+            for (i in 0 until origin) {
+                if (states.get(i) === BlockState.Unclaimed) {
+                    start = i
+                    break
+                }
             }
         }
         if (start < 0) return null

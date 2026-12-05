@@ -204,6 +204,9 @@ internal class RemoteStore(
             val integrityFailures = mutableListOf<PieceIntegrityMismatchException>()
             val expectedSize = parsedCid?.rawSize
             val knownPieceBytes = expectedSize ?: ref.size.takeIf { it > 0L }
+            if (knownPieceBytes != null) {
+                control.updateKnownTotalBytes(knownPieceBytes)
+            }
 
             val useMultiSource = config.enableMultiSource &&
                 knownPieceBytes != null &&
@@ -472,6 +475,11 @@ internal class RemoteStore(
                     control.resetContiguousPrefix()
                     val written = response.use { resp ->
                         val body = resp.body ?: throw IOException("Empty response body")
+                        val contentLen = resp.header("Content-Length")?.trim()?.toLongOrNull()
+                            ?: body.contentLength().takeIf { it > 0L }
+                        if (contentLen != null && contentLen > 0L) {
+                            control.updateKnownTotalBytes(contentLen)
+                        }
                         body.byteStream().use { input ->
                             target.outputStream().use { fileOut ->
                                 val sink: java.io.OutputStream = if (config.shouldVerify(parsedCid)) {
@@ -497,6 +505,9 @@ internal class RemoteStore(
                     }
                     if (kotlin.coroutines.coroutineContext[Job]?.isCancelled == true) {
                         throw CancellationException("Transfer cancelled during body stream")
+                    }
+                    if (written > 0L) {
+                        control.updateKnownTotalBytes(written)
                     }
                     if (expectedSize != null && written != expectedSize) {
                         throw IOException("Body length mismatch (got $written, expected $expectedSize)")

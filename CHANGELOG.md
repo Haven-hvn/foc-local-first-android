@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0
+
+- **Demand-prioritized seekable multi-provider streaming (`FocCache.openSeekable` / `SeekablePiece`).**
+  New random-access streaming handle over in-flight multi-provider transfers so media extractors
+  (e.g. Media3 `Mp4Extractor` seeking to a trailing `moov` box or user timeline scrubbing) can
+  read arbitrary `[offset, offset + length)` ranges immediately without waiting for linear prefix
+  download. `ExtentCoordinator` preempts unstarted worker tails overlapping urgent reader demand,
+  schedules nimble urgent demand extents ahead of background blocks, biases sequential prefetch
+  from the reader's playback cursor, and launches fast alternate-SP hedges if an urgent demand
+  block lags on a slow initial SP — while still completing whole-piece `PieceCIDv2` Merkle root
+  verification before installing into `LocalStore`.
+
 ## 0.7.0
 
 - **Live streaming reads (`FocCache.streamLive`).** New public flow that emits a piece's

@@ -71,7 +71,92 @@ class TransferControl(initialPriority: TransferPriority = TransferPriority.FOREG
 
     internal fun resetContiguousPrefix() {
         contiguousPrefixBytes = 0L
+        blockMap = null
     }
+
+    /**
+     * Known total piece byte length once determined from `PieceCIDv2`, [PieceRef.size], or
+     * validated HTTP response headers (`Content-Length` / `Content-Range`). `null` until known.
+     */
+    @Volatile
+    var knownTotalBytes: Long? = null
+        private set
+
+    private val totalBytesListeners = CopyOnWriteArrayList<(Long) -> Unit>()
+
+    internal fun updateKnownTotalBytes(bytes: Long) {
+        if (bytes <= 0L || knownTotalBytes == bytes) return
+        knownTotalBytes = bytes
+        for (listener in totalBytesListeners) listener(bytes)
+    }
+
+    internal fun onKnownTotalBytes(listener: (Long) -> Unit): AutoCloseable {
+        totalBytesListeners += listener
+        knownTotalBytes?.let(listener)
+        return AutoCloseable { totalBytesListeners.remove(listener) }
+    }
+
+    /**
+     * Live [LogicalBlockMap] attached while [ExtentCoordinator] is striping this piece across
+     * multiple providers, enabling out-of-order range reads and demand prioritization.
+     */
+    @Volatile
+    internal var blockMap: LogicalBlockMap? = null
+
+    private val blockCommitListeners = CopyOnWriteArrayList<(Int) -> Unit>()
+
+    internal fun onBlockCommitted(listener: (Int) -> Unit): AutoCloseable {
+        blockCommitListeners += listener
+        return AutoCloseable { blockCommitListeners.remove(listener) }
+    }
+
+    internal fun notifyBlockCommitted(blockIndex: Int) {
+        for (listener in blockCommitListeners) listener(blockIndex)
+    }
+
+    internal class DemandTicket(
+        val startByte: Long,
+        val endByteExclusive: Long,
+        private val onRelease: (DemandTicket) -> Unit,
+    ) : AutoCloseable {
+        private val closed = AtomicBoolean(false)
+        override fun close() {
+            if (closed.compareAndSet(false, true)) onRelease(this)
+        }
+    }
+
+    private val activeDemands = CopyOnWriteArrayList<DemandTicket>()
+    private val demandListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /** Playback/read cursor byte offset used to bias sequential prefetch ahead of the reader. */
+    @Volatile
+    internal var demandCursorByte: Long = 0L
+        private set
+
+    internal fun registerDemand(startByte: Long, length: Int): DemandTicket {
+        val safeStart = startByte.coerceAtLeast(0L)
+        val safeEnd = (safeStart + length.coerceAtLeast(1).toLong())
+        demandCursorByte = safeStart
+        lateinit var ticket: DemandTicket
+        ticket = DemandTicket(safeStart, safeEnd) { removed ->
+            activeDemands.remove(removed)
+        }
+        activeDemands += ticket
+        for (listener in demandListeners) listener()
+        return ticket
+    }
+
+    internal fun snapshotDemands(): List<Pair<Long, Long>> =
+        activeDemands.map { it.startByte to it.endByteExclusive }
+
+    internal fun onDemandChanged(listener: () -> Unit): AutoCloseable {
+        demandListeners += listener
+        return AutoCloseable { demandListeners.remove(listener) }
+    }
+
+    /** Total committed bytes across all blocks (or [contiguousPrefixBytes] in single-stream mode). */
+    val downloadedBytes: Long
+        get() = blockMap?.committedBytes() ?: contiguousPrefixBytes
 
     internal fun updatePriority(next: TransferPriority) {
         val prev = priority

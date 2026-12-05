@@ -154,12 +154,33 @@ class FocCache private constructor(
             }
             // Throws the transfer's failure (including verification) if it failed.
             val installed = live.done.await()
-            readFile = installed.file
-            drain(readFile.length())
+            try {
+                readFile = installed.file
+                drain(readFile.length())
+            } finally {
+                installed.release()
+            }
         } finally {
             live.close()
         }
     }.flowOn(Dispatchers.IO)
+
+    /**
+     * Opens a random-access [SeekablePiece] handle over [ref] for progressive media playback
+     * and seeking (e.g. Media3 `Mp4Extractor` reading a trailing `moov` box or user scrubbing).
+     *
+     *  - On a local cache hit, [SeekablePiece.readAt] serves directly from the cached file
+     *    with zero network I/O.
+     *  - On a cache miss, attaches to (or starts) [ref]'s shared [TransferPriority.FOREGROUND]
+     *    transfer: multi-provider [ExtentCoordinator] striping prioritizes the exact Fr32 logical
+     *    blocks requested by [SeekablePiece.readAt] while continuing sequential prefetch ahead of
+     *    the read cursor, then verifies the full `PieceCIDv2` Merkle root and installs the piece
+     *    into the local cache upon completion.
+     *  - Calling [SeekablePiece.close] detaches this handle; if other consumers (or another
+     *    [SeekablePiece]) remain attached, the underlying transfer continues uninterrupted.
+     */
+    fun openSeekable(ref: PieceRef): SeekablePiece =
+        SeekablePiece(net.openLive(ref, TransferPriority.FOREGROUND))
 
     /** Offline-friendly existence check; touches only the local metadata + fs. */
     fun exists(pieceCid: String): Boolean = net.exists(pieceCid)

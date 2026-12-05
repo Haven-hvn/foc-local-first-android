@@ -118,9 +118,14 @@ internal class ExtentCoordinator(
         val priorityListener = control.onPriorityChanged {
             wakeup.trySend(Unit)
         }
+        val demandListener = control.onDemandChanged {
+            wakeup.trySend(Unit)
+        }
 
+        control.updateKnownTotalBytes(totalBytes)
         val raf = RandomAccessFile(target, "rw")
         val channel = raf.channel
+        control.blockMap = map
 
         try {
             coroutineScope {
@@ -148,7 +153,7 @@ internal class ExtentCoordinator(
                         val now = clockMs()
 
                         // 1. Cancel any worker whose entire remaining range is already committed
-                        for (w in activeWorkers.values.toList()) {
+                        for (w in activeWorkers.snapshotWorkers()) {
                             val cur = w.currentBlock.get()
                             val end = w.assignedEndExclusive.get()
                             if (cur >= end || allBlocksCommittedInRange(map, cur, end)) {
@@ -159,7 +164,7 @@ internal class ExtentCoordinator(
                         // 2. Evaluate empirical marginal-goodput scaling window
                         val windowElapsedMs = now - lastGoodputSampleMs
                         if (windowElapsedMs >= GOODPUT_WINDOW_MS) {
-                            val progressNow = currentTotalProgressBytes(map, activeWorkers.values)
+                            val progressNow = currentTotalProgressBytes(map, activeWorkers.snapshotWorkers())
                             val deltaBytes = (progressNow - lastGoodputSampleBytes).coerceAtLeast(0L)
                             val measuredBps = deltaBytes.toDouble() * 1000.0 / windowElapsedMs.toDouble()
                             lastGoodputSampleMs = now
@@ -190,39 +195,62 @@ internal class ExtentCoordinator(
                             }
                         }
 
-                        // 3. Assign unclaimed contiguous extents or beneficial suffix splits up to targetStreams
-                        while (activeWorkers.CountNonHedge() < targetStreams && !map.allCommitted()) {
-                            if (map.hasUnclaimedBlocks()) {
-                                val firstUnclaimed = firstUnclaimedBlockIndex(map) ?: break
-                                val needsSubRange = firstUnclaimed > 0 || map.blockCount > 1
+                        // 2.5. Urgent reader demand preemption & scheduling (for FocCache.openSeekable)
+                        val urgentDemandBlocks = collectUncommittedDemandBlocks(map, control.snapshotDemands())
+                        if (urgentDemandBlocks.isNotEmpty()) {
+                            val demandStreamCap = (targetStreams + URGENT_DEMAND_EXTRA_STREAMS)
+                                .coerceAtMost(config.maxStreamsPerPiece)
+                            // Only preempt unstarted worker tails when another stream slot + candidate SP
+                            // can actually pick up the urgent block immediately (or when the only active
+                            // stream is far away and we abort it to jump to the seek target).
+                            val canLaunchAdditionalDemandStream = activeWorkers.CountNonHedge() < demandStreamCap &&
+                                selectCandidateUrl(
+                                    knownUrls = snapshotUrls(urlLock, knownUrls),
+                                    permanentlyExcluded = permanentlyExcludedUrls,
+                                    failureCounts = perUrlFailureCounts,
+                                    activeWorkers = activeWorkers.snapshotWorkers(),
+                                    forSubRange = map.blockCount > 1,
+                                    allowInBackoffFallback = activeWorkers.isEmpty(),
+                                ) != null
+                            if (canLaunchAdditionalDemandStream) {
+                                for (demandBlock in urgentDemandBlocks) {
+                                    for (w in activeWorkers.snapshotWorkers()) {
+                                        if (w.isHedge) continue
+                                        val cur = w.currentBlock.get()
+                                        val end = w.assignedEndExclusive.get()
+                                        if (demandBlock in (cur + 1) until end) {
+                                            if (w.assignedEndExclusive.compareAndSet(end, cur + 1)) {
+                                                map.releaseWorkerBlocks(w.id, cur + 1, end)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for (demandBlock in urgentDemandBlocks) {
+                                if (activeWorkers.CountNonHedge() >= demandStreamCap) break
+                                if (map.stateOf(demandBlock) !== LogicalBlockMap.BlockState.Unclaimed) continue
                                 val candidateUrl = selectCandidateUrl(
                                     knownUrls = snapshotUrls(urlLock, knownUrls),
                                     permanentlyExcluded = permanentlyExcludedUrls,
                                     failureCounts = perUrlFailureCounts,
-                                    activeWorkers = activeWorkers.values,
-                                    forSubRange = needsSubRange,
+                                    activeWorkers = activeWorkers.snapshotWorkers(),
+                                    forSubRange = demandBlock > 0 || map.blockCount > 1,
                                     allowInBackoffFallback = activeWorkers.isEmpty(),
                                 ) ?: break
-
                                 val permit = acquireWorkerPermit(primaryPermitBusy, control.priority) ?: break
-                                val maxBlocks = chooseExtentBlocks(
-                                    url = candidateUrl,
-                                    map = map,
-                                    knownCount = synchronized(urlLock) { knownUrls.size },
-                                    targetStreams = targetStreams,
-                                )
                                 val claimed = map.claimUnclaimedRun(
                                     workerId = nextWorkerId.get(),
                                     providerUrl = candidateUrl,
-                                    maxBlocks = maxBlocks,
+                                    maxBlocks = URGENT_DEMAND_EXTENT_BLOCKS,
                                     nowMs = now,
+                                    startFromBlock = demandBlock,
+                                    wrapAround = false,
                                 )
                                 if (claimed == null) {
                                     releaseWorkerPermit(primaryPermitBusy, permit)
-                                    break
+                                    continue
                                 }
                                 val workerId = nextWorkerId.getAndIncrement()
-                                // Re-stamp exact workerId if needed (nextWorkerId matched above)
                                 launchWorker(
                                     scope = workerScope,
                                     workerId = workerId,
@@ -236,6 +264,80 @@ internal class ExtentCoordinator(
                                     totalBytes = totalBytes,
                                     map = map,
                                     channel = channel,
+                                    control = control,
+                                    activeWorkers = activeWorkers,
+                                    permanentlyExcluded = permanentlyExcludedUrls,
+                                    failureCounts = perUrlFailureCounts,
+                                    recentErrors = recentErrors,
+                                    wakeup = wakeup,
+                                )
+                                peakStreams = maxOf(peakStreams, activeWorkers.size)
+                            }
+                        }
+
+                        // 3. Assign unclaimed contiguous extents or beneficial suffix splits up to targetStreams
+                        while (activeWorkers.CountNonHedge() < targetStreams && !map.allCommitted()) {
+                            if (map.hasUnclaimedBlocks()) {
+                                val cursorBlock = if (control.demandCursorByte in 0 until totalBytes) {
+                                    map.byteToBlock(control.demandCursorByte)
+                                } else {
+                                    0
+                                }
+                                val firstUnclaimed = firstUnclaimedBlockIndexFrom(map, cursorBlock) ?: break
+                                val needsSubRange = firstUnclaimed > 0 || map.blockCount > 1
+                                val candidateUrl = selectCandidateUrl(
+                                    knownUrls = snapshotUrls(urlLock, knownUrls),
+                                    permanentlyExcluded = permanentlyExcludedUrls,
+                                    failureCounts = perUrlFailureCounts,
+                                    activeWorkers = activeWorkers.snapshotWorkers(),
+                                    forSubRange = needsSubRange,
+                                    allowInBackoffFallback = activeWorkers.isEmpty(),
+                                ) ?: break
+
+                                val permit = acquireWorkerPermit(primaryPermitBusy, control.priority) ?: break
+                                val baseMaxBlocks = chooseExtentBlocks(
+                                    url = candidateUrl,
+                                    map = map,
+                                    knownCount = synchronized(urlLock) { knownUrls.size },
+                                    targetStreams = targetStreams,
+                                )
+                                // Keep block 0's initial extent nimble when interactive readers have
+                                // registered seek/live demand so a slow first SP never monopolizes blocks 0..11.
+                                val maxBlocks = if (firstUnclaimed == 0 &&
+                                    targetStreams > 1 &&
+                                    urgentDemandBlocks.isNotEmpty()
+                                ) {
+                                    minOf(baseMaxBlocks, FOREGROUND_HEAD_EXTENT_BLOCKS)
+                                } else {
+                                    baseMaxBlocks
+                                }
+                                val claimed = map.claimUnclaimedRun(
+                                    workerId = nextWorkerId.get(),
+                                    providerUrl = candidateUrl,
+                                    maxBlocks = maxBlocks,
+                                    nowMs = now,
+                                    startFromBlock = firstUnclaimed,
+                                    wrapAround = true,
+                                )
+                                if (claimed == null) {
+                                    releaseWorkerPermit(primaryPermitBusy, permit)
+                                    break
+                                }
+                                val workerId = nextWorkerId.getAndIncrement()
+                                launchWorker(
+                                    scope = workerScope,
+                                    workerId = workerId,
+                                    url = candidateUrl,
+                                    startBlock = claimed.first,
+                                    endBlockExclusive = claimed.last + 1,
+                                    isHedge = false,
+                                    permit = permit,
+                                    primaryPermitBusy = primaryPermitBusy,
+                                    pieceCid = pieceCid,
+                                    totalBytes = totalBytes,
+                                    map = map,
+                                    channel = channel,
+                                    control = control,
                                     activeWorkers = activeWorkers,
                                     permanentlyExcluded = permanentlyExcludedUrls,
                                     failureCounts = perUrlFailureCounts,
@@ -245,18 +347,19 @@ internal class ExtentCoordinator(
                                 peakStreams = maxOf(peakStreams, activeWorkers.size)
                             } else {
                                 // No unclaimed blocks remain -> evaluate completion-aware suffix split!
+                                val workerSnapshot = activeWorkers.snapshotWorkers()
                                 val candidateUrl = selectCandidateUrl(
                                     knownUrls = snapshotUrls(urlLock, knownUrls),
                                     permanentlyExcluded = permanentlyExcludedUrls,
                                     failureCounts = perUrlFailureCounts,
-                                    activeWorkers = activeWorkers.values,
+                                    activeWorkers = workerSnapshot,
                                     forSubRange = true,
                                     allowInBackoffFallback = false,
                                 ) ?: break
 
                                 val splitPlan = findBestSuffixSplit(
                                     candidateUrl = candidateUrl,
-                                    activeWorkers = activeWorkers.values,
+                                    activeWorkers = workerSnapshot,
                                     map = map,
                                     nowMs = now,
                                     isDiscoveryDone = discoveryDone.get(),
@@ -302,6 +405,7 @@ internal class ExtentCoordinator(
                                     totalBytes = totalBytes,
                                     map = map,
                                     channel = channel,
+                                    control = control,
                                     activeWorkers = activeWorkers,
                                     permanentlyExcluded = permanentlyExcludedUrls,
                                     failureCounts = perUrlFailureCounts,
@@ -312,12 +416,13 @@ internal class ExtentCoordinator(
                             }
                         }
 
-                        // 4. Stage 4 Selective Stall & Endgame Hedging
+                        // 4. Stage 4 Selective Stall, Urgent Demand & Endgame Hedging
                         if (!map.allCommitted()) {
                             val launchedHedge = maybeLaunchSelectiveHedge(
                                 scope = workerScope,
                                 nowMs = now,
                                 priority = control.priority,
+                                urgentDemandBlocks = urgentDemandBlocks,
                                 knownUrls = snapshotUrls(urlLock, knownUrls),
                                 permanentlyExcluded = permanentlyExcludedUrls,
                                 failureCounts = perUrlFailureCounts,
@@ -330,6 +435,7 @@ internal class ExtentCoordinator(
                                 totalBytes = totalBytes,
                                 map = map,
                                 channel = channel,
+                                control = control,
                                 recentErrors = recentErrors,
                                 wakeup = wakeup,
                             )
@@ -343,12 +449,15 @@ internal class ExtentCoordinator(
 
                         // 5. Check terminal failure condition: no active workers, discovery done, and nothing claimable
                         if (activeWorkers.isEmpty() && discoveryDone.get()) {
+                            // Note: even when blockCount == 1, if a server already proved UNSUPPORTED_200
+                            // in ExtentCoordinator, exclude it here so RemoteStore falls back cleanly to
+                            // downloadSingleStreamReactive instead of spinning forever on 200 OK!
                             val retryCandidate = selectCandidateUrl(
                                 knownUrls = snapshotUrls(urlLock, knownUrls),
                                 permanentlyExcluded = permanentlyExcludedUrls,
                                 failureCounts = perUrlFailureCounts,
-                                activeWorkers = activeWorkers.values,
-                                forSubRange = (firstUnclaimedBlockIndex(map) ?: 0) > 0 && map.blockCount > 1,
+                                activeWorkers = activeWorkers.snapshotWorkers(),
+                                forSubRange = true,
                                 allowInBackoffFallback = true,
                             )
                             if (retryCandidate == null) {
@@ -368,7 +477,7 @@ internal class ExtentCoordinator(
                     }
                 } finally {
                     discoveryJob?.cancel()
-                    for (w in activeWorkers.values.toList()) {
+                    for (w in activeWorkers.snapshotWorkers()) {
                         w.abortCall()
                         w.job.cancel()
                     }
@@ -387,8 +496,9 @@ internal class ExtentCoordinator(
             }
 
             if (shouldVerify) {
-                val actualRoot = map.reconstructPieceRoot(parsedCid!!.treeHeight)
-                if (!actualRoot.contentEquals(parsedCid!!.expectedRoot)) {
+                val cid = parsedCid!!
+                val actualRoot = map.reconstructPieceRoot(cid.treeHeight)
+                if (!actualRoot.contentEquals(cid.expectedRoot)) {
                     val contributors = map.distinctContributors()
                     target.delete()
                     throw MultiSourceIntegrityFailure(
@@ -409,11 +519,13 @@ internal class ExtentCoordinator(
                 hedgesLaunched = hedgesLaunched,
             )
         } catch (t: Throwable) {
+            control.blockMap = null
             runCatching { channel.close() }
             runCatching { raf.close() }
             target.delete()
             throw t
         } finally {
+            demandListener.close()
             priorityListener.close()
         }
     }
@@ -468,8 +580,25 @@ internal class ExtentCoordinator(
         }
     }
 
-    private fun Map<Int, ActiveWorker>.CountNonHedge(): Int =
-        values.count { !it.isHedge }
+    private fun ConcurrentHashMap<Int, ActiveWorker>.snapshotWorkers(): List<ActiveWorker> {
+        val out = ArrayList<ActiveWorker>()
+        val iter = values.iterator()
+        while (iter.hasNext()) {
+            val w = runCatching { iter.next() }.getOrNull() ?: continue
+            out.add(w)
+        }
+        return out
+    }
+
+    private fun ConcurrentHashMap<Int, ActiveWorker>.CountNonHedge(): Int {
+        var count = 0
+        val iter = values.iterator()
+        while (iter.hasNext()) {
+            val w = runCatching { iter.next() }.getOrNull() ?: continue
+            if (!w.isHedge) count++
+        }
+        return count
+    }
 
     private fun acquireWorkerPermit(
         primaryPermitBusy: AtomicBoolean,
@@ -511,6 +640,7 @@ internal class ExtentCoordinator(
         totalBytes: Long,
         map: LogicalBlockMap,
         channel: FileChannel,
+        control: TransferControl,
         activeWorkers: ConcurrentHashMap<Int, ActiveWorker>,
         permanentlyExcluded: MutableSet<String>,
         failureCounts: ConcurrentHashMap<String, AtomicInteger>,
@@ -537,6 +667,7 @@ internal class ExtentCoordinator(
                     totalBytes = totalBytes,
                     map = map,
                     channel = channel,
+                    control = control,
                     permanentlyExcluded = permanentlyExcluded,
                     failureCounts = failureCounts,
                     recentErrors = recentErrors,
@@ -561,6 +692,7 @@ internal class ExtentCoordinator(
         totalBytes: Long,
         map: LogicalBlockMap,
         channel: FileChannel,
+        control: TransferControl,
         permanentlyExcluded: MutableSet<String>,
         failureCounts: ConcurrentHashMap<String, AtomicInteger>,
         recentErrors: MutableList<String>,
@@ -677,7 +809,7 @@ internal class ExtentCoordinator(
 
                         if (abortedCleanlyForSplitOrOverlap) break
 
-                        map.tryCommitBlock(
+                        val committed = map.tryCommitBlock(
                             channel = channel,
                             blockIndex = blockIdx,
                             data = blockBuf,
@@ -688,6 +820,9 @@ internal class ExtentCoordinator(
                         )
                         worker.bytesInCurrentBlock.set(0)
                         worker.currentBlock.set(blockIdx + 1)
+                        if (committed) {
+                            control.notifyBlockCommitted(blockIdx)
+                        }
                         wakeup.trySend(Unit)
                     }
                 }
@@ -876,6 +1011,7 @@ internal class ExtentCoordinator(
         scope: CoroutineScope,
         nowMs: Long,
         priority: TransferPriority,
+        urgentDemandBlocks: Set<Int>,
         knownUrls: List<String>,
         permanentlyExcluded: MutableSet<String>,
         failureCounts: ConcurrentHashMap<String, AtomicInteger>,
@@ -888,14 +1024,68 @@ internal class ExtentCoordinator(
         totalBytes: Long,
         map: LogicalBlockMap,
         channel: FileChannel,
+        control: TransferControl,
         recentErrors: MutableList<String>,
         wakeup: Channel<Unit>,
     ): Boolean {
-        val inFlightHedgeBytes = activeWorkers.values
+        val workersSnapshot = activeWorkers.snapshotWorkers()
+        val inFlightHedgeBytes = workersSnapshot
             .filter { it.isHedge }
             .sumOf { map.bytesInBlockRange(it.currentBlock.get().coerceAtMost(map.blockCount - 1), it.assignedEndExclusive.get()) }
         val usedDupBytes = map.duplicateBytes() + inFlightHedgeBytes
         if (usedDupBytes >= duplicateBudgetBytes) return false
+
+        // 0. Urgent demand hedge: if an interactive reader is actively blocked waiting on a block
+        // that has been in flight on a slow/unresponsive SP for >= URGENT_DEMAND_HEDGE_MS, launch a
+        // hedge on a distinct healthy SP immediately so playback startup or seeking never stalls.
+        if (urgentDemandBlocks.isNotEmpty()) {
+            for (demandBlock in urgentDemandBlocks) {
+                if (demandBlock in hedgedBlocks || map.isCommitted(demandBlock)) continue
+                val owner = workersSnapshot.firstOrNull { !it.isHedge && it.currentBlock.get() == demandBlock }
+                    ?: continue
+                val ageMs = nowMs - owner.createdAtMs
+                if (ageMs < URGENT_DEMAND_HEDGE_MS) continue
+                val blockBytes = map.blockLength(demandBlock).toLong()
+                if (usedDupBytes + blockBytes > duplicateBudgetBytes) continue
+                val altUrl = selectAlternateUrl(
+                    knownUrls = knownUrls,
+                    permanentlyExcluded = permanentlyExcluded,
+                    failureCounts = failureCounts,
+                    activeWorkers = workersSnapshot,
+                    excludeOrigin = owner.origin,
+                    forSubRange = demandBlock > 0 || map.blockCount > 1,
+                ) ?: continue
+                val remBytes = (blockBytes - owner.bytesInCurrentBlock.get().toLong()).coerceAtLeast(0L)
+                val rateOwner = owner.liveGoodputBps(endpointStats, nowMs).coerceAtLeast(EndpointStats.MIN_GOODPUT_BPS)
+                val tRemainMs = remBytes.toDouble() * 1000.0 / rateOwner
+                val noProgressMs = nowMs - owner.lastProgressAtMs.get()
+                if (noProgressMs >= URGENT_DEMAND_HEDGE_MS || tRemainMs > URGENT_DEMAND_HEDGE_MS.toDouble()) {
+                    val permit = acquireWorkerPermit(primaryPermitBusy, priority) ?: return false
+                    hedgedBlocks += demandBlock
+                    launchWorker(
+                        scope = scope,
+                        workerId = nextWorkerId.getAndIncrement(),
+                        url = altUrl,
+                        startBlock = demandBlock,
+                        endBlockExclusive = demandBlock + 1,
+                        isHedge = true,
+                        permit = permit,
+                        primaryPermitBusy = primaryPermitBusy,
+                        pieceCid = pieceCid,
+                        totalBytes = totalBytes,
+                        map = map,
+                        channel = channel,
+                        control = control,
+                        activeWorkers = activeWorkers,
+                        permanentlyExcluded = permanentlyExcluded,
+                        failureCounts = failureCounts,
+                        recentErrors = recentErrors,
+                        wakeup = wakeup,
+                    )
+                    return true
+                }
+            }
+        }
 
         val stallThresholdMs = if (priority == TransferPriority.FOREGROUND) {
             config.stallTimeout.toMillis()
@@ -904,7 +1094,7 @@ internal class ExtentCoordinator(
         }
 
         // 1. Stall detector on active non-hedge workers
-        for (w in activeWorkers.values.toList()) {
+        for (w in workersSnapshot) {
             if (w.isHedge) continue
             val idleMs = nowMs - w.lastProgressAtMs.get()
             if (idleMs < stallThresholdMs) continue
@@ -917,7 +1107,7 @@ internal class ExtentCoordinator(
                 knownUrls = knownUrls,
                 permanentlyExcluded = permanentlyExcluded,
                 failureCounts = failureCounts,
-                activeWorkers = activeWorkers.values,
+                activeWorkers = workersSnapshot,
                 excludeOrigin = w.origin,
                 forSubRange = cur > 0 || map.blockCount > 1,
             ) ?: continue
@@ -945,6 +1135,7 @@ internal class ExtentCoordinator(
                         totalBytes = totalBytes,
                         map = map,
                         channel = channel,
+                        control = control,
                         activeWorkers = activeWorkers,
                         permanentlyExcluded = permanentlyExcluded,
                         failureCounts = failureCounts,
@@ -965,7 +1156,7 @@ internal class ExtentCoordinator(
             val ratioThreshold = if (priority == TransferPriority.FOREGROUND) 1.5 else 2.2
             val minSavingMs = if (priority == TransferPriority.FOREGROUND) 100.0 else 250.0
 
-            for (w in activeWorkers.values.toList()) {
+            for (w in workersSnapshot) {
                 if (w.isHedge) continue
                 if (nowMs - w.createdAtMs < 60L) continue
                 val cur = w.currentBlock.get()
@@ -978,7 +1169,7 @@ internal class ExtentCoordinator(
                     knownUrls = knownUrls,
                     permanentlyExcluded = permanentlyExcluded,
                     failureCounts = failureCounts,
-                    activeWorkers = activeWorkers.values,
+                    activeWorkers = workersSnapshot,
                     excludeOrigin = w.origin,
                     forSubRange = cur > 0 || map.blockCount > 1,
                 ) ?: continue
@@ -1007,6 +1198,7 @@ internal class ExtentCoordinator(
                         totalBytes = totalBytes,
                         map = map,
                         channel = channel,
+                        control = control,
                         activeWorkers = activeWorkers,
                         permanentlyExcluded = permanentlyExcluded,
                         failureCounts = failureCounts,
@@ -1044,8 +1236,35 @@ internal class ExtentCoordinator(
     private fun snapshotUrls(lock: Any, set: Set<String>): List<String> =
         synchronized(lock) { set.toList() }
 
-    private fun firstUnclaimedBlockIndex(map: LogicalBlockMap): Int? {
-        for (i in 0 until map.blockCount) {
+    private fun collectUncommittedDemandBlocks(
+        map: LogicalBlockMap,
+        demands: List<Pair<Long, Long>>,
+    ): Set<Int> {
+        if (demands.isEmpty()) return emptySet()
+        val out = LinkedHashSet<Int>()
+        for ((startByte, endByteExclusive) in demands) {
+            val clampedStart = startByte.coerceIn(0L, map.totalBytes - 1L)
+            val clampedEnd = (endByteExclusive - 1L).coerceIn(clampedStart, map.totalBytes - 1L)
+            val first = map.byteToBlock(clampedStart)
+            val last = map.byteToBlock(clampedEnd)
+            for (b in first..last) {
+                if (!map.isCommitted(b)) {
+                    out += b
+                }
+            }
+        }
+        return out
+    }
+
+    private fun firstUnclaimedBlockIndex(map: LogicalBlockMap): Int? =
+        firstUnclaimedBlockIndexFrom(map, 0)
+
+    private fun firstUnclaimedBlockIndexFrom(map: LogicalBlockMap, startFrom: Int): Int? {
+        val origin = startFrom.coerceIn(0, (map.blockCount - 1).coerceAtLeast(0))
+        for (i in origin until map.blockCount) {
+            if (map.stateOf(i) === LogicalBlockMap.BlockState.Unclaimed) return i
+        }
+        for (i in 0 until origin) {
             if (map.stateOf(i) === LogicalBlockMap.BlockState.Unclaimed) return i
         }
         return null
@@ -1092,5 +1311,9 @@ internal class ExtentCoordinator(
         private const val MAX_HTTP1_MULTI_EXTENT_BLOCKS = 12
         private const val MAX_HTTP2_MULTI_EXTENT_BLOCKS = 24
         private const val MAX_TRANSIENT_FAILURES_PER_URL = 3
+        private const val FOREGROUND_HEAD_EXTENT_BLOCKS = 2
+        private const val URGENT_DEMAND_EXTENT_BLOCKS = 2
+        private const val URGENT_DEMAND_EXTRA_STREAMS = 2
+        private const val URGENT_DEMAND_HEDGE_MS = 400L
     }
 }
