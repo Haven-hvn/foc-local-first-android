@@ -125,6 +125,16 @@ internal class LogicalBlockMap(
 
     fun committedBytes(): Long = committedBytesCounter.get()
 
+    /** Bytes in the committed run starting at block 0: `[0, return)` is fully on disk. */
+    fun contiguousCommittedPrefixBytes(): Long {
+        var prefix = 0L
+        for (i in 0 until blockCount) {
+            if (!isCommitted(i)) break
+            prefix += blockLength(i).toLong()
+        }
+        return prefix
+    }
+
     fun duplicateBytes(): Long = duplicateBytesCounter.get()
 
     fun hasUnclaimedBlocks(): Boolean {

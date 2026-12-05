@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+- **Live streaming reads (`FocCache.streamLive`).** New public flow that emits a piece's
+  contiguous committed prefix while its fanout transfer is still running, in `chunkSize`
+  chunks, starting with the first landed bytes. `stream()` is unchanged (verified-first).
+  Emitted bytes have not passed whole-piece verification yet; the flow fails with the
+  transfer/verification error after any already-emitted prefix, so consumers that
+  authenticate per chunk (e.g. AEAD) can play/read immediately. Backed by
+  `TransferControl.contiguousPrefixBytes`, fed by both retrieval paths: the single-stream
+  copy loop (per write) and multi-source striping (per coordinator tick from
+  `LogicalBlockMap.contiguousCommittedPrefixBytes`). Live consumers are first-class
+  transfer consumers: cancelling collection detaches, and the transfer outlives them
+  only while other consumers remain. Attaching to a transformed in-flight transfer
+  degrades to emitting the installed result.
+
 ## 0.6.0
 
 - **Streaming defaults tuned from live calibration-network benchmarks (24 MiB piece,

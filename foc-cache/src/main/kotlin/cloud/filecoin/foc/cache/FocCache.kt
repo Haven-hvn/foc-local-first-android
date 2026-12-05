@@ -113,6 +113,54 @@ class FocCache private constructor(
         }
     }.flowOn(Dispatchers.IO)
 
+    /**
+     * Live streaming variant. Unlike [stream], which emits nothing until the piece is
+     * verified and installed, this emits the piece's contiguous committed prefix while
+     * the fanout transfer is still running: bytes arrive in order, in [Config.chunkSize]
+     * chunks, starting as soon as the first bytes land.
+     *
+     * Emitted bytes have **not** yet passed whole-piece verification (that still gates
+     * transfer completion inside the cache). If the transfer or its verification fails,
+     * the flow fails with that error after whatever prefix was already emitted — callers
+     * that authenticate what they consume (e.g. per-chunk AEAD) can safely use the
+     * prefix; callers that cannot must buffer until completion instead. Cancelling the
+     * collecting coroutine detaches this consumer; the underlying transfer continues
+     * only while other consumers remain attached.
+     */
+    fun streamLive(ref: PieceRef): Flow<ByteArray> = flow {
+        val live = net.openLive(ref)
+        try {
+            var readFile = live.file.await()
+            var emitted = 0L
+            val buffer = ByteArray(chunkSize)
+
+            suspend fun drain(target: Long) {
+                if (target <= emitted) return
+                java.io.RandomAccessFile(readFile, "r").use { raf ->
+                    raf.seek(emitted)
+                    while (emitted < target) {
+                        val want = minOf(buffer.size.toLong(), target - emitted).toInt()
+                        val n = raf.read(buffer, 0, want)
+                        if (n <= 0) break
+                        emit(buffer.copyOf(n))
+                        emitted += n
+                    }
+                }
+            }
+
+            while (!live.done.isCompleted) {
+                drain(live.control.contiguousPrefixBytes)
+                kotlinx.coroutines.delay(LIVE_POLL_MS)
+            }
+            // Throws the transfer's failure (including verification) if it failed.
+            val installed = live.done.await()
+            readFile = installed.file
+            drain(readFile.length())
+        } finally {
+            live.close()
+        }
+    }.flowOn(Dispatchers.IO)
+
     /** Offline-friendly existence check; touches only the local metadata + fs. */
     fun exists(pieceCid: String): Boolean = net.exists(pieceCid)
 
@@ -159,6 +207,9 @@ class FocCache private constructor(
     }
 
     internal companion object {
+        /** Poll interval for [streamLive] prefix growth; transfer progress itself is event-driven. */
+        const val LIVE_POLL_MS = 20L
+
         /**
          * Host-JVM test factory backed by [InMemoryPieceMetaStore] so [FocCache] orchestration
          * can be tested without an Android SQLite runtime.

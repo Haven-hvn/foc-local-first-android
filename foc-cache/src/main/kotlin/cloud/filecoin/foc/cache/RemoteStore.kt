@@ -469,17 +469,29 @@ internal class RemoteStore(
                 try {
                     var hasher: PieceTreeHasher? = null
                     val bodyStartNs = System.nanoTime()
+                    control.resetContiguousPrefix()
                     val written = response.use { resp ->
                         val body = resp.body ?: throw IOException("Empty response body")
                         body.byteStream().use { input ->
                             target.outputStream().use { fileOut ->
-                                if (config.shouldVerify(parsedCid)) {
-                                    val verifying = VerifyingOutputStream(fileOut)
-                                    hasher = verifying.hasher
-                                    input.copyTo(verifying, BODY_BUFFER)
+                                val sink: java.io.OutputStream = if (config.shouldVerify(parsedCid)) {
+                                    VerifyingOutputStream(fileOut).also { hasher = it.hasher }
                                 } else {
-                                    input.copyTo(fileOut, BODY_BUFFER)
+                                    fileOut
                                 }
+                                // Manual copy (not copyTo) so live consumers see the
+                                // contiguous prefix grow as bytes land on disk.
+                                val buffer = ByteArray(BODY_BUFFER)
+                                var total = 0L
+                                while (true) {
+                                    val n = input.read(buffer)
+                                    if (n <= 0) break
+                                    sink.write(buffer, 0, n)
+                                    total += n
+                                    control.updateContiguousPrefix(total)
+                                }
+                                sink.flush()
+                                total
                             }
                         }
                     }

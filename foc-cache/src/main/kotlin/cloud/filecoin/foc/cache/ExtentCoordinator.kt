@@ -360,6 +360,8 @@ internal class ExtentCoordinator(
                             }
                         }
 
+                        control.updateContiguousPrefix(map.contiguousCommittedPrefixBytes())
+
                         withTimeoutOrNull(COORDINATOR_TICK_MS) {
                             wakeup.receive()
                         }
@@ -377,6 +379,7 @@ internal class ExtentCoordinator(
             channel.force(false)
             channel.close()
             raf.close()
+            control.updateContiguousPrefix(totalBytes)
 
             if (target.length() != totalBytes) {
                 target.delete()

@@ -137,6 +137,111 @@ internal class NetworkStore(
                 throw t
             }
         }
+
+        /** Live view of this consumer's transfer: bytes as they land, completion via [LiveTransfer.done]. */
+        fun liveTransfer(): LiveTransfer = LiveTransfer(
+            file = transfer.rawFileReady,
+            control = transfer.control,
+            done = slot.waiter,
+            detach = { transfer.onConsumerAborted(slot) },
+        )
+    }
+
+    /**
+     * A consumer attached to an in-flight (or cached) transfer for live reading.
+     * [file] completes with the raw temp file as soon as the transfer creates it;
+     * [TransferControl.contiguousPrefixBytes] tracks how much of it is readable.
+     * [done] completes with the verified, installed [Materialized] (or the transfer's
+     * failure). [close] detaches this consumer; the transfer cancels when its last
+     * consumer leaves.
+     */
+    class LiveTransfer internal constructor(
+        val file: CompletableDeferred<File>,
+        val control: TransferControl,
+        val done: CompletableDeferred<Materialized>,
+        private val detach: () -> Unit,
+    ) : Closeable {
+        private val detached = AtomicBoolean(false)
+
+        override fun close() {
+            if (detached.compareAndSet(false, true)) detach()
+        }
+    }
+
+    /**
+     * Attaches a live consumer to [ref]'s transfer (starting one on a miss), for
+     * [FocCache.streamLive]. A local hit returns an already-completed [LiveTransfer].
+     */
+    fun openLive(
+        ref: PieceRef,
+        priority: TransferPriority = TransferPriority.FOREGROUND,
+    ): LiveTransfer {
+        ensureOpen()
+        config.parsedCidFor(ref)
+
+        local.file(ref.pieceCid)?.let { hit ->
+            val control = TransferControl(priority)
+            control.updateContiguousPrefix(hit.length())
+            return LiveTransfer(
+                file = CompletableDeferred(hit),
+                control = control,
+                done = CompletableDeferred<Materialized>().apply { complete(Materialized(hit, cached = true)) },
+                detach = {},
+            )
+        }
+
+        while (true) {
+            ensureOpen()
+            local.file(ref.pieceCid)?.let { hit ->
+                val control = TransferControl(priority)
+                control.updateContiguousPrefix(hit.length())
+                return LiveTransfer(
+                    file = CompletableDeferred(hit),
+                    control = control,
+                    done = CompletableDeferred<Materialized>().apply { complete(Materialized(hit, cached = true)) },
+                    detach = {},
+                )
+            }
+
+            val existing = inflight[ref.pieceCid]
+            if (existing != null && existing.hasTransform) {
+                // A transformed transfer installs different bytes than the raw file a
+                // live reader would see. Degrade to waiting for its result, then emit
+                // from the installed file (no live prefix, but correct bytes).
+                val handle = existing.tryAttach(priority) ?: continue
+                val fileD = CompletableDeferred<File>()
+                val doneD = CompletableDeferred<Materialized>()
+                val ctrl = TransferControl(priority)
+                val jobRef = java.util.concurrent.atomic.AtomicReference<Job?>()
+                val job = scope.launch {
+                    try {
+                        val m = handle.awaitAndCleanup()
+                        fileD.complete(m.file)
+                        ctrl.updateContiguousPrefix(m.file.length())
+                        doneD.complete(m)
+                    } catch (t: Throwable) {
+                        fileD.completeExceptionally(t)
+                        doneD.completeExceptionally(t)
+                        if (t is CancellationException) throw t
+                    }
+                }
+                jobRef.set(job)
+                return LiveTransfer(fileD, ctrl, doneD) { jobRef.get()?.cancel() }
+            }
+            if (existing != null) {
+                existing.tryAttachLive(priority)?.let { return it }
+                continue
+            }
+
+            val created = InflightTransfer(ref, config.parsedCidFor(ref), null, priority)
+            val prev = inflight.putIfAbsent(ref.pieceCid, created)
+            if (prev == null) {
+                created.start()
+                return created.initialHandle.liveTransfer()
+            } else {
+                prev.tryAttachLive(priority)?.let { return it }
+            }
+        }
     }
 
     private inner class InflightTransfer(
@@ -149,7 +254,10 @@ internal class NetworkStore(
         private var phase: Phase = Phase.ACTIVE
         private var nextId: Long = 1L
         private val consumers = LinkedHashMap<Long, ConsumerSlot>()
-        private val control = TransferControl(initialPriority)
+        val control = TransferControl(initialPriority)
+
+        /** Completed with the raw temp file as soon as the transfer creates it. */
+        val rawFileReady = CompletableDeferred<File>()
         private var job: Job? = null
 
         val initialHandle: ConsumerHandle
@@ -179,6 +287,27 @@ internal class NetworkStore(
             } else {
                 launched.start()
             }
+        }
+
+        /** True when this transfer applies a [PieceTransform] before install; live reads of the raw file would be wrong for it. */
+        val hasTransform: Boolean get() = transform != null
+
+        /** Attaches a live consumer; null when this transfer is no longer active. */
+        fun tryAttachLive(priority: TransferPriority): LiveTransfer? {
+            var nextEffectivePriority: TransferPriority? = null
+            val slot: ConsumerSlot
+            synchronized(stateLock) {
+                if (closed.get() || phase != Phase.ACTIVE) return null
+                val id = nextId++
+                slot = ConsumerSlot(id = id, priority = priority)
+                consumers[id] = slot
+                val computed = computeMaxPriorityLocked()
+                if (computed != control.priority) {
+                    nextEffectivePriority = computed
+                }
+            }
+            nextEffectivePriority?.let { control.updatePriority(it) }
+            return ConsumerHandle(this, slot).liveTransfer()
         }
 
         fun tryAttach(priority: TransferPriority): ConsumerHandle? {
@@ -258,6 +387,7 @@ internal class NetworkStore(
             }
 
             val raw = local.newTempFile()
+            rawFileReady.complete(raw)
             var out: File? = null
             var handedOff: File? = null
             try {
@@ -330,6 +460,7 @@ internal class NetworkStore(
         }
 
         private fun completeFailure(error: Throwable) {
+            rawFileReady.completeExceptionally(error)
             val activeSlots: List<ConsumerSlot>
             synchronized(stateLock) {
                 inflight.remove(ref.pieceCid, this)

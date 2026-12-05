@@ -43,6 +43,36 @@ class TransferControl(initialPriority: TransferPriority = TransferPriority.FOREG
         return AutoCloseable { listeners.remove(listener) }
     }
 
+    /**
+     * Length of the piece's contiguous committed prefix: bytes `[0, contiguousPrefixBytes)`
+     * are fully written to the transfer's target file and safe to read while the rest is
+     * still downloading. Grows monotonically within one download attempt; a fresh attempt
+     * (multi-source recovery, next candidate) resets it to 0. Read by live consumers
+     * ([FocCache.streamLive]); it says nothing about whole-piece verification, which still
+     * gates transfer completion.
+     */
+    @Volatile
+    var contiguousPrefixBytes: Long = 0L
+        private set
+
+    private val prefixListeners = CopyOnWriteArrayList<(Long) -> Unit>()
+
+    /** Register a callback invoked whenever [contiguousPrefixBytes] grows. */
+    fun onContiguousPrefixChanged(listener: (Long) -> Unit): AutoCloseable {
+        prefixListeners += listener
+        return AutoCloseable { prefixListeners.remove(listener) }
+    }
+
+    internal fun updateContiguousPrefix(bytes: Long) {
+        if (bytes <= contiguousPrefixBytes) return
+        contiguousPrefixBytes = bytes
+        for (listener in prefixListeners) listener(bytes)
+    }
+
+    internal fun resetContiguousPrefix() {
+        contiguousPrefixBytes = 0L
+    }
+
     internal fun updatePriority(next: TransferPriority) {
         val prev = priority
         if (next != prev) {
